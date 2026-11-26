@@ -64,7 +64,7 @@ time = { version = "0.3", features = ["formatting"] }
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-ureq = { version = "3.5", default-features = false, features = ["rustls", "json"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 xz2 = "0.1"
 zeroize = { version = "1.9", features = ["derive"] }
 zip = { version = "9.8", default-features = false, features = ["deflate"] }

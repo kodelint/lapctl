@@ -49,9 +49,14 @@ impl UreqFetcher {
 
 impl HttpFetcher for UreqFetcher {
     fn get_bytes(&self, url: &str) -> CoreResult<Vec<u8>> {
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
+        let agent: ureq::Agent = ureq::Agent::config_builder().tls_config(tls).build().into();
+
         let mut last_err = String::new();
         for attempt in 0..self.max_retries {
-            let mut req = ureq::get(url).header("User-Agent", "lapctl/0.1");
+            let mut req = agent.get(url).header("User-Agent", "lapctl/0.1");
             if url.contains("api.github.com") {
                 req = req.header("Accept", "application/vnd.github+json");
                 if let Some(token) = &self.github_token {
