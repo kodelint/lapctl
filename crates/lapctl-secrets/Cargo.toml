@@ -1,0 +1,20 @@
+[package]
+name = "lapctl-secrets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lapctl-config.workspace = true
+lapctl-core.workspace = true
+regex.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

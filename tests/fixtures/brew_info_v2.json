@@ -1,0 +1,44 @@
+{
+  "formulae": [
+    {
+      "name": "jq",
+      "full_name": "jq",
+      "tap": "homebrew/core",
+      "versions": {
+        "stable": "1.8.1",
+        "head": "HEAD"
+      },
+      "installed": [
+        {
+          "version": "1.8.1",
+          "installed_as_dependency": false,
+          "installed_on_request": true
+        }
+      ]
+    },
+    {
+      "name": "bat",
+      "full_name": "bat",
+      "tap": "homebrew/core",
+      "versions": {
+        "stable": "0.25.0"
+      },
+      "installed": [
+        {
+          "version": "0.24.0",
+          "installed_as_dependency": false,
+          "installed_on_request": true
+        }
+      ]
+    }
+  ],
+  "casks": [
+    {
+      "token": "ghostty",
+      "full_token": "ghostty",
+      "tap": "homebrew/cask",
+      "version": "1.2.3",
+      "installed": "1.2.3"
+    }
+  ]
+}

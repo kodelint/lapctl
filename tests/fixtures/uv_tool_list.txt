@@ -1,0 +1,5 @@
+ruff v0.8.4
+- ruff
+httpie v3.2.4
+- http
+- https

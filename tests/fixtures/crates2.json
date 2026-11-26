@@ -1,0 +1,34 @@
+{
+  "installs": {
+    "ripgrep 14.1.1 (registry+https://github.com/rust-lang/crates.io-index)": {
+      "version_req": "=14.1.1",
+      "bins": ["rg"],
+      "features": [],
+      "all_features": false,
+      "no_default_features": false,
+      "profile": "release",
+      "target": "aarch64-apple-darwin",
+      "rustc": "rustc 1.91.0"
+    },
+    "just 1.40.0 (registry+https://github.com/rust-lang/crates.io-index)": {
+      "version_req": "=1.40.0",
+      "bins": ["just"],
+      "features": [],
+      "all_features": false,
+      "no_default_features": false,
+      "profile": "release",
+      "target": "aarch64-apple-darwin",
+      "rustc": "rustc 1.91.0"
+    },
+    "custom-tool 0.3.0 (git+https://github.com/example/custom-tool#abc1234)": {
+      "version_req": null,
+      "bins": ["custom-tool"],
+      "features": ["cli"],
+      "all_features": false,
+      "no_default_features": false,
+      "profile": "release",
+      "target": "aarch64-apple-darwin",
+      "rustc": "rustc 1.91.0"
+    }
+  }
+}

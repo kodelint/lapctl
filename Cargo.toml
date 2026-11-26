@@ -1,0 +1,78 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lapctl-core",
+    "crates/lapctl-config",
+    "crates/lapctl-lock",
+    "crates/lapctl-state",
+    "crates/lapctl-installers",
+    "crates/lapctl-files",
+    "crates/lapctl-secrets",
+    "crates/lapctl-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/kodelint/lapctl"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+
+[workspace.dependencies]
+anyhow = "1.0"
+assert_cmd = "2.2"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4.6"
+dialoguer = "0.12"
+flate2 = "1.1"
+globset = "0.4"
+hex = "0.4"
+indicatif = "0.18"
+insta = { version = "1.49", features = ["json", "redactions"] }
+miette = { version = "7.6", features = ["fancy"] }
+minijinja = "3.1"
+owo-colors = { version = "4.4", features = ["supports-colors"] }
+petgraph = "0.8"
+plist = "1.10"
+predicates = "3.1"
+proptest = "1.12"
+regex = "1.13"
+schemars = "1.2"
+secrecy = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde-saphyr = "2.2"
+serde_json = "1.0"
+sha2 = "0.11"
+similar = "3.2"
+strsim = "0.11"
+tar = "0.4"
+tempfile = "3.27"
+thiserror = "2.0"
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls", "json"] }
+xz2 = "0.1"
+zeroize = { version = "1.9", features = ["derive"] }
+zip = { version = "9.8", default-features = false, features = ["deflate"] }
+
+lapctl-core = { path = "crates/lapctl-core" }
+lapctl-config = { path = "crates/lapctl-config" }
+lapctl-lock = { path = "crates/lapctl-lock" }
+lapctl-state = { path = "crates/lapctl-state" }
+lapctl-installers = { path = "crates/lapctl-installers" }
+lapctl-files = { path = "crates/lapctl-files" }
+lapctl-secrets = { path = "crates/lapctl-secrets" }

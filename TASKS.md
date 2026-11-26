@@ -6,12 +6,12 @@ Status values: `todo`, `in_progress`, `blocked`, `done`.
 
 | Task | Workstream | Status | Notes |
 | --- | --- | --- | --- |
-| Select maintained YAML crate and write ADR | M0 | todo | Replace archived `serde_yaml` |
-| Set up Cargo workspace and shared lints | M0 | todo | Clippy pedantic, deny `unsafe_code` |
-| Define `lapctl-core` traits and types | M0 | todo | `Resource`, `Action`, `Installer`, `SecretProvider`, `CommandRunner`, `Fs`, errors; freeze after M0 gate |
-| Implement `lapctl-config` schema and JSON Schema export | M0 | todo | Includes profiles, host overlays, strict unknown-key rejection |
-| Scaffold remaining workspace crates | M0 | todo | `lapctl-lock`, `lapctl-state`, `lapctl-installers`, `lapctl-files`, `lapctl-secrets`, `lapctl-cli` |
-| Add CI workflow | M0 | todo | `cargo fmt --check`, `cargo clippy -- -D warnings`, tests, `cargo audit`, `cargo deny` |
+| Select maintained YAML crate and write ADR | M0 | done | Selected `serde-saphyr` in `docs/adr/0001-yaml-crate-selection.md` |
+| Set up Cargo workspace and shared lints | M0 | done | Edition 2024, clippy pedantic, deny `unsafe_code` |
+| Define `lapctl-core` traits and types | M0 | done | `Resource`, `Action`, `Installer`, `SecretProvider`, `CommandRunner`, `Fs`, `Engine`, errors |
+| Implement `lapctl-config` schema and JSON Schema export | M0 | done | Profiles, host overlays, `miette` diagnostics, strict `deny_unknown_fields` |
+| Scaffold remaining workspace crates | M0 | done | `lapctl-lock`, `lapctl-state`, `lapctl-installers`, `lapctl-files`, `lapctl-secrets`, `lapctl-cli` |
+| Add CI workflow | M0 | done | `.github/workflows/ci.yml` and `deny.toml` |
 
 ## M1: Engine and Installers
 

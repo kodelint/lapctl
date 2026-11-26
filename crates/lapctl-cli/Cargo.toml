@@ -1,0 +1,42 @@
+[package]
+name = "lapctl-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lapctl"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+dialoguer.workspace = true
+indicatif.workspace = true
+lapctl-config.workspace = true
+lapctl-core.workspace = true
+lapctl-files.workspace = true
+lapctl-installers.workspace = true
+lapctl-lock.workspace = true
+lapctl-secrets.workspace = true
+lapctl-state.workspace = true
+miette.workspace = true
+owo-colors.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+insta.workspace = true
+predicates.workspace = true
+tempfile.workspace = true

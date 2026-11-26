@@ -1,0 +1,7 @@
+/Users/tester/.local/bin/golangci-lint: go1.25.4
+	path	github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+	mod	github.com/golangci/golangci-lint/v2	v2.6.0	h1:abc123
+	dep	github.com/spf13/cobra	v1.9.1	h1:def456
+	build	-compiler=gc
+	build	GOARCH=arm64
+	build	GOOS=darwin

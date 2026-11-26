@@ -1,0 +1,23 @@
+[package]
+name = "lapctl-files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+globset.workspace = true
+lapctl-config.workspace = true
+lapctl-core.workspace = true
+lapctl-state.workspace = true
+minijinja.workspace = true
+plist.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+similar.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
