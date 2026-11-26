@@ -1,0 +1,324 @@
+//! Homebrew installer (`brew install` / `brew install --cask`) observing via one batched
+//! `brew info --json=v2 --installed` call.
+
+use std::sync::{Arc, Mutex};
+
+use lapctl_core::{
+    CommandRunner, CommandSpec, CoreError, CoreResult, Ctx, Installer, InstallerKind,
+    LockedPackage, ObservedPackage, PackageSpec, Platform, ResourceId, SystemCommandRunner,
+};
+use serde::Deserialize;
+
+/// Package installer backed by Homebrew.
+///
+/// Serializes mutating `brew` operations internally because Homebrew holds a global lock.
+pub struct BrewInstaller {
+    runner: Arc<dyn CommandRunner>,
+    write_lock: Mutex<()>,
+}
+
+impl std::fmt::Debug for BrewInstaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrewInstaller").finish_non_exhaustive()
+    }
+}
+
+impl Default for BrewInstaller {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BrewInstaller {
+    /// Create a [`BrewInstaller`] using [`SystemCommandRunner`] for `resolve`.
+    pub fn new() -> Self {
+        Self::with_runner(Arc::new(SystemCommandRunner))
+    }
+
+    /// Create a [`BrewInstaller`] with an injected [`CommandRunner`] for offline resolution tests.
+    pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            runner,
+            write_lock: Mutex::new(()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BrewInfoV2 {
+    #[serde(default)]
+    formulae: Vec<BrewFormula>,
+    #[serde(default)]
+    casks: Vec<BrewCask>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BrewFormula {
+    name: String,
+    #[serde(default)]
+    versions: BrewFormulaVersions,
+    #[serde(default)]
+    installed: Vec<BrewFormulaInstalled>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BrewFormulaVersions {
+    #[serde(default)]
+    stable: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BrewFormulaInstalled {
+    version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BrewCask {
+    token: String,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    installed: Option<String>,
+}
+
+/// Parse `brew info --json=v2 --installed` output into [`ObservedPackage`] entries.
+pub fn parse_brew_info_json(raw: &str) -> CoreResult<Vec<ObservedPackage>> {
+    let parsed: BrewInfoV2 = serde_json::from_str(raw)
+        .map_err(|e| CoreError::Other(format!("failed to parse brew json output: {e}")))?;
+
+    let mut out = Vec::new();
+    for f in parsed.formulae {
+        let ver = f
+            .installed
+            .first()
+            .map(|i| i.version.clone())
+            .or(f.versions.stable);
+        out.push(ObservedPackage {
+            id: ResourceId::pkg(InstallerKind::Brew, &f.name),
+            name: f.name,
+            installer: InstallerKind::Brew,
+            version: ver,
+            sha256: None,
+            path: None,
+            cask: false,
+            module: None,
+        });
+    }
+    for c in parsed.casks {
+        let ver = c.installed.or(c.version);
+        out.push(ObservedPackage {
+            id: ResourceId::pkg(InstallerKind::Brew, &c.token),
+            name: c.token,
+            installer: InstallerKind::Brew,
+            version: ver,
+            sha256: None,
+            path: None,
+            cask: true,
+            module: None,
+        });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
+}
+
+/// Build a `brew` command with `HOMEBREW_NO_AUTO_UPDATE=1` set.
+pub fn brew_cmd(args: &[&str]) -> CommandSpec {
+    CommandSpec::new("brew")
+        .args(args.iter().copied())
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+}
+
+impl Installer for BrewInstaller {
+    fn kind(&self) -> InstallerKind {
+        InstallerKind::Brew
+    }
+
+    fn preflight(&self, ctx: &Ctx) -> CoreResult<()> {
+        if ctx.runner.which("brew").is_none() {
+            return Err(CoreError::PreflightFailed {
+                component: "brew".into(),
+                reason: "Homebrew not found on PATH; run scripts/bootstrap.sh or install Homebrew"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, spec: &PackageSpec, platform: &Platform) -> CoreResult<LockedPackage> {
+        let version = if let Some(v) = spec.version.as_deref().filter(|v| *v != "latest") {
+            v.to_string()
+        } else {
+            let mut cmd = CommandSpec::new("brew")
+                .args(["info", "--json=v2"])
+                .env("HOMEBREW_NO_AUTO_UPDATE", "1");
+            if spec.cask {
+                cmd = cmd.arg("--cask");
+            }
+            cmd = cmd.arg(&spec.name);
+
+            let out = self.runner.run(&cmd)?;
+            if !out.success() {
+                return Err(CoreError::CommandFailed {
+                    program: cmd.program,
+                    code: out.status_code,
+                    stderr: out.stderr_str(),
+                });
+            }
+            let parsed = parse_brew_info_json(&out.stdout_str())?;
+            parsed
+                .into_iter()
+                .find(|p| p.name == spec.name)
+                .and_then(|p| p.version)
+                .unwrap_or_else(|| "unknown".to_string())
+        };
+
+        Ok(LockedPackage {
+            id: spec.resource_id(),
+            name: spec.name.clone(),
+            installer: InstallerKind::Brew,
+            version,
+            platform: platform.triple().to_string(),
+            url: None,
+            sha256: None,
+            cask: spec.cask,
+            tap: spec.tap.clone(),
+            features: Vec::new(),
+            git: None,
+            module: None,
+            python: None,
+            bin: None,
+            needs_sudo: false,
+        })
+    }
+
+    fn observe(&self, ctx: &Ctx) -> CoreResult<Vec<ObservedPackage>> {
+        if ctx.runner.which("brew").is_none() {
+            return Ok(Vec::new());
+        }
+        let cmd = brew_cmd(&["info", "--json=v2", "--installed"]);
+        let out = ctx.runner.run(&cmd)?;
+        if !out.success() {
+            return Err(CoreError::CommandFailed {
+                program: cmd.program,
+                code: out.status_code,
+                stderr: out.stderr_str(),
+            });
+        }
+        parse_brew_info_json(&out.stdout_str())
+    }
+
+    fn install(&self, pkg: &LockedPackage, ctx: &Ctx) -> CoreResult<()> {
+        let _guard = self.write_lock.lock();
+        if let Some(tap) = &pkg.tap {
+            let tap_cmd = brew_cmd(&["tap", tap]);
+            let tap_out = ctx.runner.run(&tap_cmd)?;
+            if !tap_out.success() {
+                return Err(CoreError::CommandFailed {
+                    program: tap_cmd.program,
+                    code: tap_out.status_code,
+                    stderr: tap_out.stderr_str(),
+                });
+            }
+        }
+
+        let cmd = if pkg.cask {
+            brew_cmd(&["install", "--cask", &pkg.name])
+        } else {
+            brew_cmd(&["install", &pkg.name])
+        };
+        let out = ctx.runner.run(&cmd)?;
+        if !out.success() {
+            return Err(CoreError::CommandFailed {
+                program: cmd.program,
+                code: out.status_code,
+                stderr: out.stderr_str(),
+            });
+        }
+        Ok(())
+    }
+
+    fn uninstall(&self, pkg: &ObservedPackage, ctx: &Ctx) -> CoreResult<()> {
+        let _guard = self.write_lock.lock();
+        let cmd = if pkg.cask {
+            brew_cmd(&["uninstall", "--cask", &pkg.name])
+        } else {
+            brew_cmd(&["uninstall", &pkg.name])
+        };
+        let out = ctx.runner.run(&cmd)?;
+        if !out.success() {
+            return Err(CoreError::CommandFailed {
+                program: cmd.program,
+                code: out.status_code,
+                stderr: out.stderr_str(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lapctl_core::{CommandOutput, FakeCommandRunner, LocalFs};
+
+    use super::*;
+
+    #[test]
+    fn parses_brew_info_fixture_and_installs_with_no_auto_update() {
+        let fixture = include_str!("../../../tests/fixtures/brew_info_v2.json");
+        let observed = parse_brew_info_json(fixture).unwrap();
+        assert_eq!(observed.len(), 3);
+        let ghostty = observed.iter().find(|p| p.name == "ghostty").unwrap();
+        assert!(ghostty.cask);
+        assert_eq!(ghostty.version.as_deref(), Some("1.2.3"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runner =
+            Arc::new(FakeCommandRunner::new().with_binary("brew", "/opt/homebrew/bin/brew"));
+        runner.on_exact(
+            "brew",
+            &["info", "--json=v2", "--installed"],
+            CommandOutput::ok(fixture),
+        );
+        runner.on_prefix("brew", &["tap"], CommandOutput::ok(""));
+        runner.on_prefix("brew", &["install"], CommandOutput::ok(""));
+
+        let ctx = Ctx::new(
+            tmp.path(),
+            Arc::clone(&runner) as _,
+            Arc::new(LocalFs::new(tmp.path())),
+        );
+        let installer = BrewInstaller::with_runner(Arc::clone(&runner) as _);
+        assert_eq!(installer.observe(&ctx).unwrap().len(), 3);
+
+        let pkg = LockedPackage {
+            id: ResourceId::pkg(InstallerKind::Brew, "ghostty"),
+            name: "ghostty".into(),
+            installer: InstallerKind::Brew,
+            version: "1.2.3".into(),
+            platform: Platform::AARCH64_APPLE_DARWIN.into(),
+            url: None,
+            sha256: None,
+            cask: true,
+            tap: Some("custom/tap".into()),
+            features: vec![],
+            git: None,
+            module: None,
+            python: None,
+            bin: None,
+            needs_sudo: false,
+        };
+        installer.install(&pkg, &ctx).unwrap();
+
+        let recorded = runner.recorded();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[1].args, vec!["tap", "custom/tap"]);
+        assert_eq!(recorded[2].args, vec!["install", "--cask", "ghostty"]);
+        assert_eq!(
+            recorded[2]
+                .env
+                .get("HOMEBREW_NO_AUTO_UPDATE")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+}

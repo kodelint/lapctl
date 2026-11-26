@@ -1,0 +1,799 @@
+//! Direct URL and GitHub release installer with SHA256 verification, caching, archive extraction,
+//! macOS `.dmg`/`.pkg` handling, and quarantine removal.
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use flate2::read::GzDecoder;
+use lapctl_core::{
+    CommandSpec, CoreError, CoreResult, Ctx, Installer, InstallerKind, LockedPackage,
+    ObservedPackage, PackageSpec, Platform, ResourceId, sha256_bytes, sha256_file,
+};
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use xz2::read::XzDecoder;
+
+/// Blocking HTTP client abstraction so `UrlInstaller` tests stay completely offline.
+pub trait HttpFetcher: Send + Sync {
+    /// Fetch raw bytes from a URL, following redirects and retrying transient failures.
+    fn get_bytes(&self, url: &str) -> CoreResult<Vec<u8>>;
+}
+
+/// Real blocking HTTP fetcher backed by `ureq` + `rustls`.
+pub struct UreqFetcher {
+    github_token: Option<SecretString>,
+    max_retries: usize,
+}
+
+impl std::fmt::Debug for UreqFetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UreqFetcher")
+            .field("max_retries", &self.max_retries)
+            .field("has_github_token", &self.github_token.is_some())
+            .finish()
+    }
+}
+
+impl UreqFetcher {
+    /// Create a [`UreqFetcher`] with an optional GitHub API token.
+    pub fn new(github_token: Option<SecretString>) -> Self {
+        Self {
+            github_token,
+            max_retries: 3,
+        }
+    }
+}
+
+impl HttpFetcher for UreqFetcher {
+    fn get_bytes(&self, url: &str) -> CoreResult<Vec<u8>> {
+        let mut last_err = String::new();
+        for attempt in 0..self.max_retries {
+            let mut req = ureq::get(url).header("User-Agent", "lapctl/0.1");
+            if url.contains("api.github.com") {
+                req = req.header("Accept", "application/vnd.github+json");
+                if let Some(token) = &self.github_token {
+                    req = req.header(
+                        "Authorization",
+                        &format!("Bearer {}", token.expose_secret()),
+                    );
+                }
+            }
+            match req.call() {
+                Ok(mut resp) => {
+                    let bytes = resp
+                        .body_mut()
+                        .with_config()
+                        .limit(512 * 1024 * 1024)
+                        .read_to_vec()
+                        .map_err(|e| CoreError::Network(format!("reading {url}: {e}")))?;
+                    return Ok(bytes);
+                }
+                Err(err) => {
+                    last_err = err.to_string();
+                    if attempt + 1 < self.max_retries {
+                        let backoff_ms = 250u64 * (1u64 << attempt);
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                    }
+                }
+            }
+        }
+        Err(CoreError::Network(format!(
+            "failed to download {url} after {} attempts: {last_err}",
+            self.max_retries
+        )))
+    }
+}
+
+/// Offline fake [`HttpFetcher`] for unit and integration tests.
+#[derive(Debug, Default)]
+pub struct FakeHttpFetcher {
+    responses: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl FakeHttpFetcher {
+    /// Create an empty [`FakeHttpFetcher`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a static byte payload for an exact URL.
+    pub fn register(&self, url: impl Into<String>, body: impl Into<Vec<u8>>) {
+        if let Ok(mut guard) = self.responses.lock() {
+            guard.insert(url.into(), body.into());
+        }
+    }
+}
+
+impl HttpFetcher for FakeHttpFetcher {
+    fn get_bytes(&self, url: &str) -> CoreResult<Vec<u8>> {
+        self.responses
+            .lock()
+            .ok()
+            .and_then(|map| map.get(url).cloned())
+            .ok_or_else(|| CoreError::Network(format!("no fake HTTP response for {url}")))
+    }
+}
+
+/// Direct URL and GitHub release installer.
+pub struct UrlInstaller {
+    fetcher: Arc<dyn HttpFetcher>,
+}
+
+impl std::fmt::Debug for UrlInstaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UrlInstaller").finish_non_exhaustive()
+    }
+}
+
+impl UrlInstaller {
+    /// Create a [`UrlInstaller`] backed by the provided [`HttpFetcher`].
+    pub fn new(fetcher: Arc<dyn HttpFetcher>) -> Self {
+        Self { fetcher }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// Expand `{version}`, `{os}`, `{arch}`, `{rust_arch}`, and `{short_arch}` placeholders.
+pub fn expand_template(template: &str, version: &str, platform: &Platform) -> String {
+    let arch = if template.contains("apple-darwin") {
+        platform.rust_arch()
+    } else {
+        platform.short_arch()
+    };
+    template
+        .replace("{version}", version)
+        .replace("{os}", platform.os_name())
+        .replace("{arch}", arch)
+        .replace("{rust_arch}", platform.rust_arch())
+        .replace("{short_arch}", platform.short_arch())
+}
+
+/// Supported archive and package formats inferred from a download URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactFormat {
+    /// Raw executable binary.
+    RawBinary,
+    /// Gzip-compressed tar archive (`.tar.gz` or `.tgz`).
+    TarGz,
+    /// XZ-compressed tar archive (`.tar.xz`).
+    TarXz,
+    /// Zip archive (`.zip`).
+    Zip,
+    /// macOS disk image (`.dmg`).
+    Dmg,
+    /// macOS installer package (`.pkg`, requires `sudo`).
+    Pkg,
+}
+
+/// Detect the artifact format from its download URL or filename.
+pub fn detect_format(url: &str) -> ArtifactFormat {
+    let clean = url.split('?').next().unwrap_or(url);
+    let lower = clean.to_ascii_lowercase();
+    let ext = Path::new(clean)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+
+    if lower.ends_with(".tar.gz") || ext.as_deref() == Some("tgz") {
+        ArtifactFormat::TarGz
+    } else if lower.ends_with(".tar.xz") {
+        ArtifactFormat::TarXz
+    } else if ext.as_deref() == Some("zip") {
+        ArtifactFormat::Zip
+    } else if ext.as_deref() == Some("dmg") {
+        ArtifactFormat::Dmg
+    } else if ext.as_deref() == Some("pkg") {
+        ArtifactFormat::Pkg
+    } else {
+        ArtifactFormat::RawBinary
+    }
+}
+
+/// Extract a single named binary from a `.tar.gz`, `.tar.xz`, or `.zip` archive in memory.
+pub fn extract_binary_from_archive(
+    format: ArtifactFormat,
+    archive_bytes: &[u8],
+    bin_name: &str,
+) -> CoreResult<Vec<u8>> {
+    match format {
+        ArtifactFormat::RawBinary => Ok(archive_bytes.to_vec()),
+        ArtifactFormat::TarGz => {
+            let decoder = GzDecoder::new(Cursor::new(archive_bytes));
+            extract_from_tar(tar::Archive::new(decoder), bin_name)
+        }
+        ArtifactFormat::TarXz => {
+            let decoder = XzDecoder::new(Cursor::new(archive_bytes));
+            extract_from_tar(tar::Archive::new(decoder), bin_name)
+        }
+        ArtifactFormat::Zip => extract_from_zip(archive_bytes, bin_name),
+        ArtifactFormat::Dmg | ArtifactFormat::Pkg => Err(CoreError::Archive(
+            "dmg and pkg artifacts are handled by macOS installer tools".into(),
+        )),
+    }
+}
+
+fn extract_from_tar<R: Read>(mut archive: tar::Archive<R>, bin_name: &str) -> CoreResult<Vec<u8>> {
+    let entries = archive
+        .entries()
+        .map_err(|e| CoreError::Archive(format!("failed to read tar archive: {e}")))?;
+
+    let mut fallback: Option<Vec<u8>> = None;
+    let mut file_count = 0usize;
+
+    for entry in entries {
+        let mut entry =
+            entry.map_err(|e| CoreError::Archive(format!("failed to read tar entry: {e}")))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        file_count += 1;
+        let path = entry
+            .path()
+            .map_err(|e| CoreError::Archive(format!("invalid tar path: {e}")))?;
+        let matches = path.file_name().and_then(|s| s.to_str()) == Some(bin_name);
+        if matches {
+            let mut buf = Vec::new();
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| CoreError::Archive(format!("failed reading `{bin_name}`: {e}")))?;
+            return Ok(buf);
+        }
+        if file_count == 1 {
+            let mut buf = Vec::new();
+            if entry.read_to_end(&mut buf).is_ok() {
+                fallback = Some(buf);
+            }
+        } else {
+            fallback = None;
+        }
+    }
+
+    fallback.ok_or_else(|| {
+        CoreError::Archive(format!(
+            "binary `{bin_name}` not found in tar archive (set `bin:` in packages.yaml)"
+        ))
+    })
+}
+
+fn extract_from_zip(bytes: &[u8], bin_name: &str) -> CoreResult<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| CoreError::Archive(format!("failed to open zip archive: {e}")))?;
+
+    let mut single_file_idx: Option<usize> = None;
+    let mut file_count = 0usize;
+
+    for i in 0..zip.len() {
+        let file = zip
+            .by_index(i)
+            .map_err(|e| CoreError::Archive(format!("failed reading zip index {i}: {e}")))?;
+        if file.is_dir() {
+            continue;
+        }
+        file_count += 1;
+        let entry_name = file
+            .name()
+            .map_err(|e| CoreError::Archive(format!("invalid zip entry name: {e}")))?;
+        let name = Path::new(entry_name.as_ref())
+            .file_name()
+            .and_then(|s| s.to_str());
+        let is_match = name == Some(bin_name);
+        if is_match {
+            drop(file);
+            let mut target = zip
+                .by_index(i)
+                .map_err(|e| CoreError::Archive(format!("failed opening `{bin_name}`: {e}")))?;
+            let mut buf = Vec::new();
+            target
+                .read_to_end(&mut buf)
+                .map_err(|e| CoreError::Archive(format!("failed extracting `{bin_name}`: {e}")))?;
+            return Ok(buf);
+        }
+        if file_count == 1 {
+            single_file_idx = Some(i);
+        } else {
+            single_file_idx = None;
+        }
+    }
+
+    if let Some(i) = single_file_idx {
+        let mut target = zip
+            .by_index(i)
+            .map_err(|e| CoreError::Archive(format!("failed opening zip entry: {e}")))?;
+        let mut buf = Vec::new();
+        target
+            .read_to_end(&mut buf)
+            .map_err(|e| CoreError::Archive(format!("failed extracting zip entry: {e}")))?;
+        return Ok(buf);
+    }
+
+    Err(CoreError::Archive(format!(
+        "binary `{bin_name}` not found in zip archive"
+    )))
+}
+
+fn verify_sha256(id: &str, bytes: &[u8], expected: &str) -> CoreResult<()> {
+    let actual = sha256_bytes(bytes);
+    if actual != expected.to_ascii_lowercase() {
+        return Err(CoreError::ChecksumMismatch {
+            id: id.to_string(),
+            expected: expected.to_string(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn strip_quarantine(ctx: &Ctx, dest: &Path) {
+    if ctx.platform.is_macos() {
+        let cmd = CommandSpec::new("xattr").args([
+            "-d",
+            "com.apple.quarantine",
+            &dest.display().to_string(),
+        ]);
+        let _ = ctx.runner.run(&cmd);
+    }
+}
+
+/// Write a sidecar metadata file beside `~/.cache/lapctl/downloads` or inside `~/.local/state/lapctl/url-receipts`
+/// so archive-extracted binaries can be matched against the locked artifact SHA256 deterministically.
+fn receipt_path(ctx: &Ctx, name: &str) -> PathBuf {
+    ctx.state_dir
+        .join("url-receipts")
+        .join(format!("{name}.json"))
+}
+
+#[derive(Debug, serde::Serialize, Deserialize)]
+struct UrlReceipt {
+    version: String,
+    artifact_sha256: String,
+    binary_sha256: String,
+    dest_path: PathBuf,
+}
+
+fn install_dmg(
+    ctx: &Ctx,
+    pkg: &LockedPackage,
+    bin_name: &str,
+    cached_path: &Path,
+    expected_sha: &str,
+) -> CoreResult<(PathBuf, String)> {
+    let mount = ctx.cache_dir.join(format!("mnt-{}", pkg.name));
+    ctx.fs.create_dir_all(&mount)?;
+    let attach = CommandSpec::new("hdiutil").args([
+        "attach",
+        "-nobrowse",
+        "-quiet",
+        "-mountpoint",
+        &mount.display().to_string(),
+        &cached_path.display().to_string(),
+    ]);
+    let out = ctx.runner.run(&attach)?;
+    if !out.success() {
+        return Err(CoreError::CommandFailed {
+            program: attach.program,
+            code: out.status_code,
+            stderr: out.stderr_str(),
+        });
+    }
+
+    let app_name = format!("{bin_name}.app");
+    let app_dest = PathBuf::from("/Applications").join(&app_name);
+    let cp = CommandSpec::new("cp").args([
+        "-R",
+        &mount.join(&app_name).display().to_string(),
+        &app_dest.display().to_string(),
+    ]);
+    let cp_res = ctx.runner.run(&cp);
+    let detach =
+        CommandSpec::new("hdiutil").args(["detach", "-quiet", &mount.display().to_string()]);
+    let _ = ctx.runner.run(&detach);
+
+    let cp_out = cp_res?;
+    if !cp_out.success() {
+        return Err(CoreError::CommandFailed {
+            program: cp.program,
+            code: cp_out.status_code,
+            stderr: cp_out.stderr_str(),
+        });
+    }
+    strip_quarantine(ctx, &app_dest);
+    Ok((app_dest, expected_sha.to_string()))
+}
+
+fn install_pkg(ctx: &Ctx, cached_path: &Path, expected_sha: &str) -> CoreResult<(PathBuf, String)> {
+    let cmd = CommandSpec::new("sudo").args([
+        "installer",
+        "-pkg",
+        &cached_path.display().to_string(),
+        "-target",
+        "/",
+    ]);
+    let out = ctx.runner.run(&cmd)?;
+    if !out.success() {
+        return Err(CoreError::CommandFailed {
+            program: cmd.program,
+            code: out.status_code,
+            stderr: out.stderr_str(),
+        });
+    }
+    Ok((cached_path.to_path_buf(), expected_sha.to_string()))
+}
+
+impl Installer for UrlInstaller {
+    fn kind(&self) -> InstallerKind {
+        InstallerKind::Url
+    }
+
+    fn preflight(&self, _ctx: &Ctx) -> CoreResult<()> {
+        Ok(())
+    }
+
+    fn resolve(&self, spec: &PackageSpec, platform: &Platform) -> CoreResult<LockedPackage> {
+        let (version, resolved_url) = if let Some(repo) = &spec.github {
+            let api_url = match spec.version.as_deref() {
+                None | Some("latest") => {
+                    format!("https://api.github.com/repos/{repo}/releases/latest")
+                }
+                Some(v) => {
+                    let tag = if v.starts_with('v') {
+                        v.to_string()
+                    } else {
+                        format!("v{v}")
+                    };
+                    format!("https://api.github.com/repos/{repo}/releases/tags/{tag}")
+                }
+            };
+            let body = self.fetcher.get_bytes(&api_url)?;
+            let release: GithubRelease = serde_json::from_slice(&body).map_err(|e| {
+                CoreError::Network(format!("invalid GitHub release JSON from {api_url}: {e}"))
+            })?;
+            let clean_ver = release
+                .tag_name
+                .strip_prefix('v')
+                .unwrap_or(&release.tag_name)
+                .to_string();
+            let asset_pattern = spec.asset.as_deref().ok_or_else(|| {
+                CoreError::InvalidConfig(format!(
+                    "url package `{}` using `github:` must specify `asset:`",
+                    spec.name
+                ))
+            })?;
+            let expected_asset = expand_template(asset_pattern, &clean_ver, platform);
+            let asset = release
+                .assets
+                .into_iter()
+                .find(|a| a.name == expected_asset)
+                .ok_or_else(|| {
+                    CoreError::Network(format!(
+                        "release `{}` of `{repo}` has no asset named `{expected_asset}`",
+                        release.tag_name
+                    ))
+                })?;
+            (clean_ver, asset.browser_download_url)
+        } else if let Some(url_tmpl) = &spec.url {
+            let ver = spec.version.clone().ok_or_else(|| {
+                CoreError::InvalidConfig(format!(
+                    "url package `{}` using `url:` must specify `version`",
+                    spec.name
+                ))
+            })?;
+            let expanded = expand_template(url_tmpl, &ver, platform);
+            (ver, expanded)
+        } else {
+            return Err(CoreError::InvalidConfig(format!(
+                "url package `{}` requires `url` or `github`",
+                spec.name
+            )));
+        };
+
+        let sha256 = if let Some(pinned) = &spec.sha256 {
+            pinned.to_ascii_lowercase()
+        } else {
+            let bytes = self.fetcher.get_bytes(&resolved_url)?;
+            sha256_bytes(&bytes)
+        };
+
+        let needs_sudo = detect_format(&resolved_url) == ArtifactFormat::Pkg;
+
+        Ok(LockedPackage {
+            id: spec.resource_id(),
+            name: spec.name.clone(),
+            installer: InstallerKind::Url,
+            version,
+            platform: platform.triple().to_string(),
+            url: Some(resolved_url),
+            sha256: Some(sha256),
+            cask: false,
+            tap: None,
+            features: Vec::new(),
+            git: None,
+            module: None,
+            python: None,
+            bin: spec.bin.clone(),
+            needs_sudo,
+        })
+    }
+
+    fn observe(&self, ctx: &Ctx) -> CoreResult<Vec<ObservedPackage>> {
+        let mut out = Vec::new();
+        let receipts_dir = ctx.state_dir.join("url-receipts");
+        if ctx.fs.is_dir(&receipts_dir) {
+            for entry in ctx.fs.read_dir(&receipts_dir)? {
+                let Some(stem) = entry.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Ok(raw) = ctx.fs.read_to_string(&entry)
+                    && let Ok(receipt) = serde_json::from_str::<UrlReceipt>(&raw)
+                    && ctx.fs.exists(&receipt.dest_path)
+                {
+                    let live_hash = if ctx.fs.is_file(&receipt.dest_path) {
+                        sha256_file(ctx.fs.as_ref(), &receipt.dest_path).ok()
+                    } else {
+                        Some(receipt.binary_sha256.clone())
+                    };
+                    let verified_artifact_sha =
+                        if live_hash.as_deref() == Some(receipt.binary_sha256.as_str()) {
+                            Some(receipt.artifact_sha256)
+                        } else {
+                            live_hash
+                        };
+                    out.push(ObservedPackage {
+                        id: ResourceId::pkg(InstallerKind::Url, stem),
+                        name: stem.to_string(),
+                        installer: InstallerKind::Url,
+                        version: Some(receipt.version),
+                        sha256: verified_artifact_sha,
+                        path: Some(receipt.dest_path),
+                        cask: false,
+                        module: None,
+                    });
+                }
+            }
+        }
+
+        // Also detect raw binaries placed directly in ~/.local/bin without a receipt.
+        let bin_dir = ctx.fs.expand_tilde("~/.local/bin");
+        if ctx.fs.is_dir(&bin_dir) {
+            for entry in ctx.fs.read_dir(&bin_dir)? {
+                if !ctx.fs.is_file(&entry) {
+                    continue;
+                }
+                let Some(name) = entry.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let id = ResourceId::pkg(InstallerKind::Url, name);
+                if out.iter().any(|p| p.id == id) {
+                    continue;
+                }
+                let hash = sha256_file(ctx.fs.as_ref(), &entry).ok();
+                out.push(ObservedPackage {
+                    id,
+                    name: name.to_string(),
+                    installer: InstallerKind::Url,
+                    version: None,
+                    sha256: hash,
+                    path: Some(entry),
+                    cask: false,
+                    module: None,
+                });
+            }
+        }
+
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    }
+
+    fn install(&self, pkg: &LockedPackage, ctx: &Ctx) -> CoreResult<()> {
+        let url = pkg
+            .url
+            .as_deref()
+            .ok_or_else(|| CoreError::MissingLockEntry {
+                id: pkg.id.to_string(),
+                platform: pkg.platform.clone(),
+            })?;
+        let expected_sha = pkg.sha256.as_deref().ok_or_else(|| {
+            CoreError::InvalidConfig(format!("locked url package `{}` is missing sha256", pkg.id))
+        })?;
+
+        let cache_dir = ctx.downloads_cache_dir();
+        ctx.fs.create_dir_all(&cache_dir)?;
+        let cached_path = cache_dir.join(expected_sha);
+
+        let artifact_bytes = if ctx.fs.exists(&cached_path) {
+            ctx.fs.read(&cached_path)?
+        } else {
+            let downloaded = self.fetcher.get_bytes(url)?;
+            verify_sha256(pkg.id.as_str(), &downloaded, expected_sha)?;
+            ctx.fs.write(&cached_path, &downloaded)?;
+            downloaded
+        };
+
+        // Always verify SHA256 before extracting anything (even from cache).
+        verify_sha256(pkg.id.as_str(), &artifact_bytes, expected_sha)?;
+
+        let format = detect_format(url);
+        let bin_name = pkg.bin.as_deref().unwrap_or(&pkg.name);
+
+        let (dest_path, binary_sha256) = match format {
+            ArtifactFormat::RawBinary
+            | ArtifactFormat::TarGz
+            | ArtifactFormat::TarXz
+            | ArtifactFormat::Zip => {
+                let binary = extract_binary_from_archive(format, &artifact_bytes, bin_name)?;
+                let dest = ctx.fs.expand_tilde(&format!("~/.local/bin/{bin_name}"));
+                ctx.fs.write(&dest, &binary)?;
+                ctx.fs.set_permissions(&dest, 0o755)?;
+                strip_quarantine(ctx, &dest);
+                (dest, sha256_bytes(&binary))
+            }
+            ArtifactFormat::Dmg => install_dmg(ctx, pkg, bin_name, &cached_path, expected_sha)?,
+            ArtifactFormat::Pkg => install_pkg(ctx, &cached_path, expected_sha)?,
+        };
+
+        let receipt = UrlReceipt {
+            version: pkg.version.clone(),
+            artifact_sha256: expected_sha.to_string(),
+            binary_sha256,
+            dest_path,
+        };
+        let receipt_json = serde_json::to_string_pretty(&receipt)
+            .map_err(|e| CoreError::Other(format!("failed to serialize url receipt: {e}")))?;
+        ctx.fs
+            .write(&receipt_path(ctx, &pkg.name), receipt_json.as_bytes())?;
+
+        Ok(())
+    }
+
+    fn uninstall(&self, pkg: &ObservedPackage, ctx: &Ctx) -> CoreResult<()> {
+        if let Some(path) = &pkg.path
+            && ctx.fs.exists(path)
+        {
+            if ctx.fs.is_dir(path) {
+                ctx.fs.remove_dir_all(path)?;
+            } else {
+                ctx.fs.remove_file(path)?;
+            }
+        }
+        let rp = receipt_path(ctx, &pkg.name);
+        if ctx.fs.exists(&rp) {
+            ctx.fs.remove_file(&rp)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use lapctl_core::{CommandOutput, FakeCommandRunner, Fs, LocalFs};
+
+    use super::*;
+
+    fn make_tar_gz(bin_name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, bin_name, payload).unwrap();
+            builder.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn resolves_github_release_verifies_sha_extracts_tar_gz_and_strips_quarantine() {
+        let archive = make_tar_gz("starship", b"#!/bin/sh\necho starship\n");
+        let archive_sha = sha256_bytes(&archive);
+
+        let fetcher = Arc::new(FakeHttpFetcher::new());
+        fetcher.register(
+            "https://api.github.com/repos/starship/starship/releases/latest",
+            include_bytes!("../../../tests/fixtures/github_release_starship.json").to_vec(),
+        );
+        fetcher.register(
+            "https://github.com/starship/starship/releases/download/v1.24.1/starship-aarch64-apple-darwin.tar.gz",
+            archive,
+        );
+
+        let installer = UrlInstaller::new(Arc::clone(&fetcher) as _);
+        let spec = PackageSpec {
+            name: "starship".into(),
+            installer: InstallerKind::Url,
+            version: Some("latest".into()),
+            cask: false,
+            tap: None,
+            features: vec![],
+            git: None,
+            module: None,
+            python: None,
+            url: None,
+            github: Some("starship/starship".into()),
+            asset: Some("starship-{arch}-apple-darwin.tar.gz".into()),
+            bin: Some("starship".into()),
+            sha256: None,
+        };
+
+        let platform = Platform::new(Platform::AARCH64_APPLE_DARWIN);
+        let locked = installer.resolve(&spec, &platform).unwrap();
+        assert_eq!(locked.version, "1.24.1");
+        assert_eq!(locked.sha256.as_deref(), Some(archive_sha.as_str()));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = Arc::new(FakeCommandRunner::new());
+        runner.on_prefix("xattr", &["-d"], CommandOutput::ok(""));
+        let fs = Arc::new(LocalFs::new(tmp.path()));
+        let mut ctx = Ctx::new(tmp.path(), Arc::clone(&runner) as _, Arc::clone(&fs) as _);
+        ctx.platform = platform;
+
+        installer.install(&locked, &ctx).unwrap();
+
+        let dest = fs.expand_tilde("~/.local/bin/starship");
+        assert!(fs.exists(&dest));
+        assert_eq!(fs.permissions(&dest).unwrap(), 0o755);
+
+        // Quarantine attribute stripped after verification.
+        assert!(runner.recorded().iter().any(|c| c.program == "xattr"));
+
+        // Observe returns matching artifact hash.
+        let observed = installer.observe(&ctx).unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].sha256.as_deref(), Some(archive_sha.as_str()));
+    }
+
+    #[test]
+    fn checksum_mismatch_is_a_hard_failure_before_extraction() {
+        let archive = make_tar_gz("tool", b"evil-binary");
+        let fetcher = Arc::new(FakeHttpFetcher::new());
+        fetcher.register("https://example.test/tool.tar.gz", archive);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = Arc::new(LocalFs::new(tmp.path()));
+        let ctx = Ctx::new(
+            tmp.path(),
+            Arc::new(FakeCommandRunner::new()),
+            Arc::clone(&fs) as _,
+        );
+        let installer = UrlInstaller::new(fetcher);
+
+        let locked = LockedPackage {
+            id: ResourceId::pkg(InstallerKind::Url, "tool"),
+            name: "tool".into(),
+            installer: InstallerKind::Url,
+            version: "1.0.0".into(),
+            platform: Platform::AARCH64_APPLE_DARWIN.into(),
+            url: Some("https://example.test/tool.tar.gz".into()),
+            sha256: Some("0".repeat(64)),
+            cask: false,
+            tap: None,
+            features: vec![],
+            git: None,
+            module: None,
+            python: None,
+            bin: Some("tool".into()),
+            needs_sudo: false,
+        };
+
+        let err = installer.install(&locked, &ctx).unwrap_err();
+        assert!(matches!(err, CoreError::ChecksumMismatch { .. }));
+        assert!(!fs.exists(&fs.expand_tilde("~/.local/bin/tool")));
+    }
+}

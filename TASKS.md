@@ -17,10 +17,10 @@ Status values: `todo`, `in_progress`, `blocked`, `done`.
 
 | Task | Workstream | Status | Notes |
 | --- | --- | --- | --- |
-| Implement `cargo`, `uv`, and `go` installers with fixture tests | WS-A | todo | Batched observation and toolchain dependencies |
-| Implement `brew` and `url` installers with fixture tests | WS-B | todo | Archives, GitHub release shortcut, SHA256 check, quarantine strip, dmg/pkg |
-| Implement dotfiles `link`, `render`, and `copy` with drift detection | WS-C | todo | Uses last-written hashes from `state.json` |
-| Implement lock, state, planner, and executor | WS-D | todo | Dependency graph, per-resource failure handling, fake-runner `plan` end to end |
+| Implement `cargo`, `uv`, and `go` installers with fixture tests | WS-A | done | Batched observation via `BatchObserver`, toolchain resources, and fixture tests |
+| Implement `brew` and `url` installers with fixture tests | WS-B | done | Archives (`.tar.gz`, `.tar.xz`, `.zip`), GitHub releases, SHA256 cache, quarantine strip, dmg/pkg |
+| Implement dotfiles `link`, `render`, and `copy` with drift detection | WS-C | done | `MiniJinja` render, unified diffs, last-written hashes, deny-list safe backups |
+| Implement lock, state, planner, and executor | WS-D | done | Platform-keyed TOML lockfile, atomic JSON state, dependency-ordered engine |
 
 ## M2: Apps, Secrets, and CLI
 

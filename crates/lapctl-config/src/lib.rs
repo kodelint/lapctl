@@ -5,7 +5,7 @@ pub mod loader;
 pub mod schema;
 
 pub use error::{ConfigError, ConfigResult, YamlDiagnostic};
-pub use loader::{LoadOptions, LoadedConfig, load_config};
+pub use loader::{LoadOptions, LoadedConfig, load_config, parse_yaml};
 pub use schema::{
     AppConfig, AppInstallConfig, AppsFile, DotfileConfig, DotfilesFile, FileMode, IncludesConfig,
     PackageConfig, PackagesFile, PlistConfig, PostInstallHookConfig, ProfileOverlay, ProfileSpec,
