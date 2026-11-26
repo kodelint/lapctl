@@ -1,5 +1,7 @@
-//! `lapctl` command-line entrypoint.
+//! `lapctl` binary entrypoint.
 
 fn main() {
-    println!("lapctl scaffold");
+    lapctl_cli::install_panic_hook();
+    let code = lapctl_cli::run_cli();
+    std::process::exit(code);
 }

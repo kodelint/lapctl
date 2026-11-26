@@ -1,0 +1,1153 @@
+//! Implementation of all `lapctl` CLI subcommands.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, bail};
+use chrono::Utc;
+use clap::CommandFactory;
+use clap_complete::Shell;
+use lapctl_config::{
+    FileMode, LoadOptions, LoadedConfig, ShellKind, export_json_schema, load_config,
+};
+use lapctl_core::{
+    ActionKind, CommandSpec, Engine, Installer, InstallerKind, MachineFingerprint, ObservedPackage,
+    ResourceId, ResourceKind, ResourceResult, diff_fingerprints,
+};
+use lapctl_files::capture_path;
+use lapctl_installers::default_installers;
+use lapctl_lock::{Lockfile, UpgradeMode, resolve_lockfile};
+use lapctl_secrets::{
+    SecretStore, build_deny_list, install_pre_commit_hook, parse_secrets_str, scan_repo,
+    scan_staged_files, update_gitignore_for_secrets,
+};
+use lapctl_state::StateFile;
+use secrecy::SecretString;
+use serde::Serialize;
+
+use crate::assemble::assemble_resources;
+use crate::output::{
+    DoctorCheck, RenderStyle, write_apply_report, write_doctor, write_fingerprint, write_plan,
+};
+use crate::{
+    Cli, EXIT_CHANGES_OR_DRIFT, EXIT_ERROR, EXIT_OK, RuntimeDeps, SecretsCommands, build_ctx,
+    resolve_repo_dir,
+};
+
+fn load_repo_config(cli: &Cli, deps: &RuntimeDeps) -> anyhow::Result<LoadedConfig> {
+    let repo = resolve_repo_dir(cli, deps.fs.as_ref());
+    let hostname = std::env::var("HOSTNAME").ok();
+    let cfg = load_config(
+        &repo,
+        deps.fs.as_ref(),
+        &LoadOptions {
+            profile: cli.profile.clone(),
+            hostname,
+        },
+    )?;
+    Ok(cfg)
+}
+
+fn load_github_token(cfg: &LoadedConfig, deps: &RuntimeDeps) -> Option<SecretString> {
+    let path = deps.fs.expand_tilde(&cfg.secrets.secrets_file);
+    SecretStore::load(deps.fs.as_ref(), &path)
+        .ok()
+        .and_then(|s| s.get("GITHUB_TOKEN"))
+}
+
+fn build_installers(
+    cfg: &LoadedConfig,
+    deps: &RuntimeDeps,
+) -> BTreeMap<InstallerKind, Arc<dyn Installer>> {
+    let token = load_github_token(cfg, deps);
+    default_installers(Arc::clone(&deps.runner), cfg.toolchains.go.clone(), token)
+}
+
+/// `lapctl init`
+pub fn cmd_init(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    yes: bool,
+    shells_arg: Option<&[crate::CliShell]>,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let mut repo_dir = resolve_repo_dir(cli, deps.fs.as_ref());
+    let mut profile = cli.profile.clone().unwrap_or_else(|| "base".to_string());
+    let mut shells: Vec<ShellKind> = shells_arg.map_or_else(
+        || vec![ShellKind::Zsh, ShellKind::Bash],
+        |s| s.iter().copied().map(ShellKind::from).collect(),
+    );
+
+    if !yes && deps.stdin_is_tty && deps.stdout_is_tty {
+        let input_repo: String = dialoguer::Input::new()
+            .with_prompt("Config repository path")
+            .default(repo_dir.display().to_string())
+            .interact_text()?;
+        repo_dir = deps.fs.expand_tilde(&input_repo);
+
+        let profiles = ["base", "work", "personal"];
+        let selected = dialoguer::Select::new()
+            .with_prompt("Default profile for this laptop")
+            .items(profiles)
+            .default(0)
+            .interact()?;
+        profile = profiles[selected].to_string();
+
+        let shell_choices = ["zsh", "bash"];
+        let chosen = dialoguer::MultiSelect::new()
+            .with_prompt("Shells to hook for secrets")
+            .items(shell_choices)
+            .defaults(&[true, true])
+            .interact()?;
+        shells = chosen
+            .into_iter()
+            .map(|i| {
+                if i == 0 {
+                    ShellKind::Zsh
+                } else {
+                    ShellKind::Bash
+                }
+            })
+            .collect();
+        if shells.is_empty() {
+            shells.push(ShellKind::Zsh);
+        }
+    }
+
+    deps.fs.create_dir_all(&repo_dir)?;
+    deps.fs.create_dir_all(&repo_dir.join("files"))?;
+    deps.fs.create_dir_all(&repo_dir.join("apps"))?;
+
+    let lapctl_yaml = format!(
+        "version: 1\ndefault_profile: {profile}\nvariables:\n  profile: {profile}\nprofiles:\n  base:\n    variables: {{}}\n  work:\n    extends: [base]\n    variables: {{}}\n  personal:\n    extends: [base]\n    variables: {{}}\n"
+    );
+    write_if_missing(deps, &repo_dir.join("lapctl.yaml"), &lapctl_yaml)?;
+    write_if_missing(
+        deps,
+        &repo_dir.join("packages.yaml"),
+        "toolchains: {}\npackages: []\n",
+    )?;
+    write_if_missing(deps, &repo_dir.join("dotfiles.yaml"), "dotfiles: []\n")?;
+    write_if_missing(deps, &repo_dir.join("apps.yaml"), "apps: []\n")?;
+
+    let shell_list: Vec<&str> = shells.iter().map(|s| s.as_str()).collect();
+    let secrets_yaml = format!(
+        "secrets_file: ~/.config/lapctl/secrets.env\nshells: [{}]\nrequired: []\nsecret_files: []\n",
+        shell_list.join(", ")
+    );
+    write_if_missing(deps, &repo_dir.join("secrets.yaml"), &secrets_yaml)?;
+
+    update_gitignore_for_secrets(&repo_dir, deps.fs.as_ref())?;
+    if deps.fs.is_dir(&repo_dir.join(".git")) {
+        install_pre_commit_hook(&repo_dir, deps.fs.as_ref())?;
+    }
+
+    if cli.json {
+        #[derive(Serialize)]
+        struct InitJson {
+            schema_version: u32,
+            repo: String,
+            profile: String,
+        }
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&InitJson {
+                schema_version: 1,
+                repo: repo_dir.display().to_string(),
+                profile,
+            })?
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Initialized lapctl repository at {} (profile: {}).",
+            repo_dir.display(),
+            profile
+        )?;
+        writeln!(out, "Next: edit packages.yaml and run `lapctl lock`.")?;
+    }
+    Ok(EXIT_OK)
+}
+
+fn write_if_missing(deps: &RuntimeDeps, path: &Path, content: &str) -> anyhow::Result<()> {
+    if !deps.fs.exists(path) {
+        deps.fs.write(path, content.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// `lapctl lock`
+pub fn cmd_lock(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    upgrade: Option<&str>,
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let cfg = load_repo_config(cli, deps)?;
+    let repo_dir = resolve_repo_dir(cli, deps.fs.as_ref());
+    let lock_path = repo_dir.join("lapctl.lock");
+    let existing = if deps.fs.exists(&lock_path) {
+        Some(Lockfile::load(deps.fs.as_ref(), &lock_path)?)
+    } else {
+        None
+    };
+
+    let mode = match upgrade {
+        None => UpgradeMode::KeepExisting,
+        Some("*") => UpgradeMode::All,
+        Some(id) => UpgradeMode::Only(ResourceId::new(id)),
+    };
+
+    // Only `lapctl lock --upgrade` triggers `brew update`.
+    if matches!(mode, UpgradeMode::All)
+        && cfg
+            .packages
+            .iter()
+            .any(|p| p.installer == InstallerKind::Brew)
+        && deps.runner.which("brew").is_some()
+    {
+        let _ = writeln!(err_out, "Updating Homebrew formulas...");
+        let _ = deps.runner.run(&CommandSpec::new("brew").arg("update"));
+    }
+
+    let installers = build_installers(&cfg, deps);
+    let mut lock = resolve_lockfile(&cfg, existing.as_ref(), &deps.platform, &installers, &mode)?;
+    lock.save(deps.fs.as_ref(), &lock_path)?;
+
+    if cli.json {
+        #[derive(Serialize)]
+        struct LockJson {
+            schema_version: u32,
+            path: String,
+            packages: usize,
+            toolchains: usize,
+        }
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&LockJson {
+                schema_version: 1,
+                path: lock_path.display().to_string(),
+                packages: lock.package.len(),
+                toolchains: lock.toolchain.len(),
+            })?
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Locked {} packages and {} toolchains into {}.",
+            lock.package.len(),
+            lock.toolchain.len(),
+            lock_path.display()
+        )?;
+    }
+    Ok(EXIT_OK)
+}
+
+/// `lapctl plan`
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_plan(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    only: &[String],
+    skip: &[String],
+    strict: bool,
+    full: bool,
+    style: &RenderStyle,
+    out: &mut dyn Write,
+    _err_out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let cfg = load_repo_config(cli, deps)?;
+    let ctx = build_ctx(cli, deps, true, strict, false);
+    let lock_path = ctx.repo_dir.join("lapctl.lock");
+    let lock = Lockfile::load_optional(deps.fs.as_ref(), &lock_path)?;
+    let state = StateFile::load(deps.fs.as_ref(), &ctx.state_file())?;
+    let installers = build_installers(&cfg, deps);
+
+    let require_lock = !cfg.packages.is_empty();
+    let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, require_lock)?;
+    let raw_plan = Engine::plan(&resources, &ctx)?;
+    let plan = raw_plan.filter(only, skip);
+
+    write_plan(out, &plan, style, cli.json, full)?;
+
+    if plan.is_empty() {
+        Ok(EXIT_OK)
+    } else {
+        Ok(EXIT_CHANGES_OR_DRIFT)
+    }
+}
+
+/// `lapctl apply`
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_apply(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    yes: bool,
+    force: bool,
+    only: &[String],
+    skip: &[String],
+    strict: bool,
+    style: &RenderStyle,
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let cfg = load_repo_config(cli, deps)?;
+    let ctx = build_ctx(cli, deps, false, strict, force);
+    let lock_path = ctx.repo_dir.join("lapctl.lock");
+    let lock = Lockfile::load_optional(deps.fs.as_ref(), &lock_path)?;
+    let mut state = StateFile::load(deps.fs.as_ref(), &ctx.state_file())?;
+    let installers = build_installers(&cfg, deps);
+
+    let require_lock = !cfg.packages.is_empty();
+    let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, require_lock)?;
+    let raw_plan = Engine::plan(&resources, &ctx)?;
+    let plan = raw_plan.filter(only, skip);
+
+    if !plan.has_executable_actions() {
+        if plan.is_empty() {
+            if cli.json {
+                write_apply_report(out, &lapctl_core::ApplyReport::default(), style, true)?;
+            } else {
+                writeln!(out, "Nothing to do. This laptop matches lapctl.lock.")?;
+            }
+            return Ok(EXIT_OK);
+        }
+        write_plan(out, &plan, style, cli.json, false)?;
+        return Ok(EXIT_OK);
+    }
+
+    if !cli.json {
+        write_plan(err_out, &plan, style, false, false)?;
+    }
+
+    // Confirm before mutating the machine.
+    if !yes {
+        if !deps.stdin_is_tty || !deps.stdout_is_tty {
+            bail!("refusing to prompt without an interactive TTY; pass `--yes` to apply");
+        }
+        let has_destructive = plan.actions.iter().any(|a| a.destructive);
+        if has_destructive {
+            let typed: String = dialoguer::Input::new()
+                .with_prompt("Destructive overwrite planned. Type `overwrite` to confirm")
+                .interact_text()?;
+            if typed.trim() != "overwrite" {
+                writeln!(out, "Aborted. No changes were made.")?;
+                return Ok(EXIT_OK);
+            }
+        } else {
+            let confirmed = dialoguer::Confirm::new()
+                .with_prompt("Execute this plan?")
+                .default(false)
+                .interact()?;
+            if !confirmed {
+                writeln!(out, "Aborted. No changes were made.")?;
+                return Ok(EXIT_OK);
+            }
+        }
+    }
+
+    let kind_by_id: BTreeMap<ResourceId, ResourceKind> = resources
+        .iter()
+        .map(|r| (r.id().clone(), r.kind()))
+        .collect();
+
+    let report = Engine::apply(&resources, &plan, &ctx);
+
+    for res in &report.results {
+        if let ResourceResult::Applied(outcome) = res
+            && outcome.changed
+        {
+            let kind = kind_by_id
+                .get(&outcome.id)
+                .copied()
+                .unwrap_or(ResourceKind::Package);
+            state.record_apply(outcome, kind, BTreeMap::new());
+        }
+    }
+    state.save(deps.fs.as_ref(), &ctx.state_file())?;
+
+    // Write structured apply log to ~/.local/state/lapctl/logs/<timestamp>.log (never secrets).
+    let log_dir = ctx.state_dir.join("logs");
+    let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let log_path = log_dir.join(format!("{ts}.log"));
+    let mut log_buf = Vec::new();
+    let plain_style = RenderStyle {
+        color: false,
+        unicode: false,
+    };
+    let _ = write_apply_report(&mut log_buf, &report, &plain_style, false);
+    let _ = deps.fs.write(&log_path, &log_buf);
+
+    write_apply_report(out, &report, style, cli.json)?;
+
+    if report.has_failures() {
+        Ok(EXIT_ERROR)
+    } else {
+        Ok(EXIT_OK)
+    }
+}
+
+/// `lapctl status`
+pub fn cmd_status(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    unmanaged: bool,
+    non_interactive: bool,
+    style: &RenderStyle,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let cfg = load_repo_config(cli, deps)?;
+    let ctx = build_ctx(cli, deps, true, false, false);
+    let installers = build_installers(&cfg, deps);
+
+    if unmanaged {
+        return cmd_status_unmanaged(cli, &cfg, &ctx, &installers, out);
+    }
+
+    let lock_path = ctx.repo_dir.join("lapctl.lock");
+    let lock = Lockfile::load_optional(deps.fs.as_ref(), &lock_path)?;
+    let state = StateFile::load(deps.fs.as_ref(), &ctx.state_file())?;
+    let require_lock = !cfg.packages.is_empty();
+    let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, require_lock)?;
+    let plan = Engine::plan(&resources, &ctx)?;
+
+    // Interactive drift resolution for locally edited files when running on a TTY.
+    if !cli.json && !non_interactive && deps.stdin_is_tty && deps.stdout_is_tty {
+        let drifted: Vec<_> = plan
+            .actions
+            .iter()
+            .filter(|a| {
+                a.action == ActionKind::NeedsAttention
+                    && matches!(a.kind, ResourceKind::Dotfile | ResourceKind::AppConfig)
+            })
+            .collect();
+
+        for item in drifted {
+            let path = item
+                .id
+                .as_str()
+                .strip_prefix("file:")
+                .unwrap_or(item.id.as_str());
+            let choice = dialoguer::Select::new()
+                .with_prompt(format!("Drift detected in `{path}`"))
+                .items([
+                    "Keep mine (capture into repo)",
+                    "Take repo version (overwrite with backup)",
+                    "Show diff",
+                    "Skip",
+                ])
+                .default(3)
+                .interact()?;
+            match choice {
+                0 => {
+                    let deny = build_deny_list(&cfg.secrets, deps.fs.as_ref());
+                    let res =
+                        capture_path(&ctx.repo_dir, path, FileMode::Copy, &deny, deps.fs.as_ref())?;
+                    writeln!(
+                        out,
+                        "Captured {} into {}.",
+                        res.target_path, res.repo_source
+                    )?;
+                }
+                1 => {
+                    writeln!(
+                        out,
+                        "Run `lapctl apply --only {} --force` to overwrite with backup.",
+                        item.id
+                    )?;
+                }
+                2 => {
+                    if let Some(diff) = &item.detail {
+                        writeln!(out, "{diff}")?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    write_plan(out, &plan, style, cli.json, false)?;
+    if plan.is_empty() {
+        Ok(EXIT_OK)
+    } else {
+        Ok(EXIT_CHANGES_OR_DRIFT)
+    }
+}
+
+fn cmd_status_unmanaged(
+    cli: &Cli,
+    cfg: &LoadedConfig,
+    ctx: &lapctl_core::Ctx,
+    installers: &BTreeMap<InstallerKind, Arc<dyn Installer>>,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    #[derive(Serialize)]
+    struct Envelope {
+        schema_version: u32,
+        unmanaged: Vec<ObservedPackage>,
+    }
+
+    let managed_ids: BTreeSet<ResourceId> = cfg
+        .packages
+        .iter()
+        .map(lapctl_core::PackageSpec::resource_id)
+        .collect();
+    let mut extras: Vec<ObservedPackage> = Vec::new();
+    for installer in installers.values() {
+        if let Ok(list) = installer.observe(ctx) {
+            for pkg in list {
+                if !managed_ids.contains(&pkg.id) {
+                    extras.push(pkg);
+                }
+            }
+        }
+    }
+    extras.sort_by(|a, b| a.id.cmp(&b.id));
+
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&Envelope {
+                schema_version: 1,
+                unmanaged: extras,
+            })?
+        )?;
+        return Ok(EXIT_OK);
+    }
+
+    if extras.is_empty() {
+        writeln!(out, "No unmanaged packages found.")?;
+        return Ok(EXIT_OK);
+    }
+    writeln!(out, "Unmanaged packages ({}):", extras.len())?;
+    for pkg in &extras {
+        let ver = pkg.version.as_deref().unwrap_or("unknown");
+        writeln!(out, "  ? {:<34} {ver}", pkg.id)?;
+    }
+    Ok(EXIT_CHANGES_OR_DRIFT)
+}
+
+/// `lapctl capture`
+pub fn cmd_capture(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    target: &str,
+    mode: FileMode,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let repo = resolve_repo_dir(cli, deps.fs.as_ref());
+    let deny = load_repo_config(cli, deps).map_or_else(
+        |_| build_deny_list(&lapctl_config::SecretsFile::default(), deps.fs.as_ref()),
+        |cfg| build_deny_list(&cfg.secrets, deps.fs.as_ref()),
+    );
+
+    let res = capture_path(&repo, target, mode, &deny, deps.fs.as_ref())?;
+    if cli.json {
+        #[derive(Serialize)]
+        struct CaptureJson {
+            schema_version: u32,
+            target: String,
+            source: String,
+            mode: FileMode,
+        }
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&CaptureJson {
+                schema_version: 1,
+                target: res.target_path,
+                source: res.repo_source,
+                mode: res.mode,
+            })?
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Captured {} into {} (mode: {:?}).",
+            res.target_path, res.repo_source, res.mode
+        )?;
+    }
+    Ok(EXIT_OK)
+}
+
+/// Fast-path handler for `lapctl secrets env`.
+pub fn cmd_secrets_env(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    shell: ShellKind,
+    unsafe_print: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    if deps.stdout_is_tty && !unsafe_print {
+        bail!(
+            "refusing to print secret values to an interactive terminal; run inside `eval \"$(lapctl secrets env --shell {})\"` or pass `--unsafe-print`",
+            shell.as_str()
+        );
+    }
+
+    let secrets_path_raw = load_repo_config(cli, deps).map_or_else(
+        |_| "~/.config/lapctl/secrets.env".to_string(),
+        |c| c.secrets.secrets_file,
+    );
+    let path = deps.fs.expand_tilde(&secrets_path_raw);
+    if !deps.fs.exists(&path) {
+        return Ok(EXIT_OK);
+    }
+
+    let store = SecretStore::load(deps.fs.as_ref(), &path)?;
+    let rendered = store.render_shell_exports(shell);
+    out.write_all(rendered.as_bytes())?;
+    Ok(EXIT_OK)
+}
+
+/// `lapctl secrets <subcommand>`
+pub fn cmd_secrets(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    sub: &SecretsCommands,
+    _style: &RenderStyle,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    match sub {
+        SecretsCommands::Env {
+            shell,
+            unsafe_print,
+        } => cmd_secrets_env(cli, deps, (*shell).into(), *unsafe_print, out),
+        SecretsCommands::Set { key } => {
+            let cfg =
+                load_repo_config(cli, deps).unwrap_or_else(|_| empty_loaded_config(cli, deps));
+            let path = deps.fs.expand_tilde(&cfg.secrets.secrets_file);
+            let mut store = SecretStore::load(deps.fs.as_ref(), &path)?;
+
+            let secret = if deps.stdin_is_tty {
+                let val = dialoguer::Password::new()
+                    .with_prompt(format!("Value for {key}"))
+                    .interact()?;
+                SecretString::from(val)
+            } else {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                let trimmed = buf.trim_end_matches(['\r', '\n']).to_string();
+                SecretString::from(trimmed)
+            };
+
+            store.set(key.clone(), secret)?;
+            store.save(deps.fs.as_ref(), &path)?;
+            writeln!(
+                out,
+                "Set secret `{key}` in {} (mode 0600).",
+                cfg.secrets.secrets_file
+            )?;
+            Ok(EXIT_OK)
+        }
+        SecretsCommands::Unset { key } => {
+            let cfg =
+                load_repo_config(cli, deps).unwrap_or_else(|_| empty_loaded_config(cli, deps));
+            let path = deps.fs.expand_tilde(&cfg.secrets.secrets_file);
+            let mut store = SecretStore::load(deps.fs.as_ref(), &path)?;
+            if store.unset(key) {
+                store.save(deps.fs.as_ref(), &path)?;
+                writeln!(out, "Removed secret `{key}`.")?;
+            } else {
+                writeln!(out, "Secret `{key}` was not set.")?;
+            }
+            Ok(EXIT_OK)
+        }
+        SecretsCommands::Import { file } => {
+            let cfg =
+                load_repo_config(cli, deps).unwrap_or_else(|_| empty_loaded_config(cli, deps));
+            let dest = deps.fs.expand_tilde(&cfg.secrets.secrets_file);
+            let src_raw = deps
+                .fs
+                .read_to_string(file)
+                .with_context(|| format!("could not read import file `{}`", file.display()))?;
+            let incoming = parse_secrets_str(&src_raw)?;
+            let imported_count = incoming.keys().len();
+            let mut store = SecretStore::load(deps.fs.as_ref(), &dest)?;
+            store.merge(incoming);
+            store.save(deps.fs.as_ref(), &dest)?;
+            writeln!(
+                out,
+                "Imported {imported_count} secrets into {} (mode 0600).",
+                cfg.secrets.secrets_file
+            )?;
+            Ok(EXIT_OK)
+        }
+        SecretsCommands::List => cmd_secrets_list(cli, deps, out),
+        SecretsCommands::Check => cmd_secrets_check(cli, deps, out),
+    }
+}
+
+#[derive(Serialize)]
+struct SecretKeyStatus {
+    key: String,
+    required: bool,
+    present: bool,
+}
+
+fn cmd_secrets_list(cli: &Cli, deps: &RuntimeDeps, out: &mut dyn Write) -> anyhow::Result<i32> {
+    #[derive(Serialize)]
+    struct Envelope {
+        schema_version: u32,
+        secrets: Vec<SecretKeyStatus>,
+    }
+
+    let cfg = load_repo_config(cli, deps).unwrap_or_else(|_| empty_loaded_config(cli, deps));
+    let path = deps.fs.expand_tilde(&cfg.secrets.secrets_file);
+    let store = SecretStore::load(deps.fs.as_ref(), &path)?;
+    let mut all_keys: BTreeSet<String> = cfg.secrets.required.iter().cloned().collect();
+    for k in store.keys() {
+        all_keys.insert(k);
+    }
+
+    let items: Vec<SecretKeyStatus> = all_keys
+        .into_iter()
+        .map(|key| SecretKeyStatus {
+            required: cfg.secrets.required.contains(&key),
+            present: store.contains(&key),
+            key,
+        })
+        .collect();
+
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&Envelope {
+                schema_version: 1,
+                secrets: items,
+            })?
+        )?;
+    } else if items.is_empty() {
+        writeln!(out, "No secrets configured or set.")?;
+    } else {
+        for item in &items {
+            let status = if item.present { "set" } else { "missing" };
+            let req = if item.required { " (required)" } else { "" };
+            writeln!(out, "  {:<28} {status}{req}", item.key)?;
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_secrets_check(cli: &Cli, deps: &RuntimeDeps, out: &mut dyn Write) -> anyhow::Result<i32> {
+    #[derive(Serialize)]
+    struct Envelope {
+        schema_version: u32,
+        ok: bool,
+        problems: Vec<String>,
+    }
+
+    let cfg = load_repo_config(cli, deps)?;
+    let path = deps.fs.expand_tilde(&cfg.secrets.secrets_file);
+    let mut problems: Vec<String> = Vec::new();
+
+    if deps.fs.exists(&path) {
+        let mode = deps.fs.permissions(&path).unwrap_or(0);
+        if mode != 0o600 {
+            problems.push(format!(
+                "{} has mode {mode:04o}, expected 0600 (fix: chmod 0600 {})",
+                cfg.secrets.secrets_file, cfg.secrets.secrets_file
+            ));
+        }
+        let store = SecretStore::load(deps.fs.as_ref(), &path)?;
+        for req in &cfg.secrets.required {
+            if !store.contains(req) {
+                problems.push(format!(
+                    "missing required secret `{req}` (fix: lapctl secrets set {req})"
+                ));
+            }
+        }
+    } else if !cfg.secrets.required.is_empty() {
+        problems.push(format!(
+            "secrets file {} does not exist",
+            cfg.secrets.secrets_file
+        ));
+    }
+
+    for sf in &cfg.secrets.secret_files {
+        let p = deps.fs.expand_tilde(&sf.path);
+        let expected = u32::from_str_radix(sf.mode.trim_start_matches("0o"), 8).unwrap_or(0o600);
+        if deps.fs.exists(&p) {
+            let actual = deps.fs.permissions(&p).unwrap_or(0);
+            if actual != expected {
+                problems.push(format!(
+                    "{} has mode {actual:04o}, expected {expected:04o}",
+                    sf.path
+                ));
+            }
+        } else {
+            problems.push(format!("missing secret file {}", sf.path));
+        }
+    }
+
+    if cli.json {
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&Envelope {
+                schema_version: 1,
+                ok: problems.is_empty(),
+                problems: problems.clone(),
+            })?
+        )?;
+    } else if problems.is_empty() {
+        writeln!(out, "All secrets and secret files check out.")?;
+    } else {
+        for p in &problems {
+            writeln!(out, "  ! {p}")?;
+        }
+    }
+
+    if problems.is_empty() {
+        Ok(EXIT_OK)
+    } else {
+        Ok(EXIT_CHANGES_OR_DRIFT)
+    }
+}
+
+fn empty_loaded_config(cli: &Cli, deps: &RuntimeDeps) -> LoadedConfig {
+    LoadedConfig {
+        repo_dir: resolve_repo_dir(cli, deps.fs.as_ref()),
+        profile: cli.profile.clone().unwrap_or_else(|| "base".into()),
+        hostname: None,
+        variables: BTreeMap::new(),
+        toolchains: lapctl_config::ToolchainsConfig::default(),
+        packages: Vec::new(),
+        dotfiles: Vec::new(),
+        apps: Vec::new(),
+        hooks: Vec::new(),
+        secrets: lapctl_config::SecretsFile::default(),
+    }
+}
+
+/// `lapctl prune`
+pub fn cmd_prune(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    yes: bool,
+    _style: &RenderStyle,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let cfg = load_repo_config(cli, deps)?;
+    let ctx = build_ctx(cli, deps, false, false, false);
+    let lock = Lockfile::load_optional(deps.fs.as_ref(), &ctx.repo_dir.join("lapctl.lock"))?;
+    let mut state = StateFile::load(deps.fs.as_ref(), &ctx.state_file())?;
+    let installers = build_installers(&cfg, deps);
+    let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, false)?;
+
+    let active_ids: BTreeSet<ResourceId> = resources.iter().map(|r| r.id().clone()).collect();
+    let orphans: Vec<_> = state
+        .owned_orphans(&active_ids)
+        .into_iter()
+        .cloned()
+        .collect();
+
+    if orphans.is_empty() {
+        writeln!(out, "Nothing to prune.")?;
+        return Ok(EXIT_OK);
+    }
+
+    writeln!(
+        out,
+        "Resources owned by lapctl to remove ({}):",
+        orphans.len()
+    )?;
+    for o in &orphans {
+        writeln!(out, "  - {}", o.id)?;
+    }
+
+    if !yes {
+        if !deps.stdin_is_tty || !deps.stdout_is_tty {
+            bail!("refusing to prune without an interactive TTY; pass `--yes` to confirm");
+        }
+        let typed: String = dialoguer::Input::new()
+            .with_prompt("Type `prune` to permanently remove these resources")
+            .interact_text()?;
+        if typed.trim() != "prune" {
+            writeln!(out, "Aborted. No resources were removed.")?;
+            return Ok(EXIT_OK);
+        }
+    }
+
+    let deny = build_deny_list(&cfg.secrets, deps.fs.as_ref());
+    for orphan in &orphans {
+        match orphan.kind {
+            ResourceKind::Dotfile | ResourceKind::AppConfig => {
+                if let Some(raw_path) = orphan.id.as_str().strip_prefix("file:") {
+                    let expanded = deps.fs.expand_tilde(raw_path);
+                    if !deny.contains(&expanded) && deps.fs.exists(&expanded) {
+                        deps.fs.remove_file(&expanded)?;
+                    }
+                }
+            }
+            ResourceKind::Package => {
+                let parts: Vec<&str> = orphan.id.as_str().splitn(3, ':').collect();
+                if parts.len() == 3
+                    && let Ok(kind) = parts[1].parse::<InstallerKind>()
+                    && let Some(inst) = installers.get(&kind)
+                {
+                    let obs = ObservedPackage {
+                        id: orphan.id.clone(),
+                        name: parts[2].to_string(),
+                        installer: kind,
+                        version: orphan.version.clone(),
+                        sha256: None,
+                        path: None,
+                        cask: orphan.metadata.get("cask").is_some_and(|v| v == "true"),
+                        module: None,
+                    };
+                    inst.uninstall(&obs, &ctx)?;
+                }
+            }
+            _ => {}
+        }
+        state.remove(&orphan.id);
+    }
+    state.save(deps.fs.as_ref(), &ctx.state_file())?;
+    writeln!(out, "Pruned {} resources.", orphans.len())?;
+    Ok(EXIT_OK)
+}
+
+/// `lapctl fingerprint`
+pub fn cmd_fingerprint(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    diff_path: Option<&Path>,
+    style: &RenderStyle,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let cfg = load_repo_config(cli, deps)?;
+    let ctx = build_ctx(cli, deps, true, false, false);
+    let lock = Lockfile::load_optional(deps.fs.as_ref(), &ctx.repo_dir.join("lapctl.lock"))?;
+    let state = StateFile::load(deps.fs.as_ref(), &ctx.state_file())?;
+    let installers = build_installers(&cfg, deps);
+
+    let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, false)?;
+    let observed = Engine::observe_all(&resources, &ctx)?;
+    let local_fp = MachineFingerprint::from_observed(&observed);
+
+    if let Some(other_path) = diff_path {
+        let raw = deps
+            .fs
+            .read_to_string(other_path)
+            .with_context(|| format!("could not read fingerprint `{}`", other_path.display()))?;
+        let remote_fp: MachineFingerprint = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid fingerprint JSON in `{}`", other_path.display()))?;
+        let diffs = diff_fingerprints(&local_fp, &remote_fp);
+        write_fingerprint(out, &local_fp, Some(&diffs), style, cli.json)?;
+        return if diffs.is_empty() {
+            Ok(EXIT_OK)
+        } else {
+            Ok(EXIT_CHANGES_OR_DRIFT)
+        };
+    }
+
+    write_fingerprint(out, &local_fp, None, style, cli.json)?;
+    Ok(EXIT_OK)
+}
+
+/// `lapctl doctor`
+pub fn cmd_doctor(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    style: &RenderStyle,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let mut checks = Vec::new();
+
+    // 1. Xcode Command Line Tools (macOS).
+    if deps.platform.is_macos() {
+        let xcode_ok = deps
+            .runner
+            .run(&CommandSpec::new("xcode-select").arg("-p"))
+            .is_ok_and(|o| o.success());
+        checks.push(DoctorCheck {
+            name: "Xcode CLT".into(),
+            ok: xcode_ok,
+            detail: if xcode_ok {
+                "installed".into()
+            } else {
+                "missing".into()
+            },
+            fix: (!xcode_ok).then(|| "xcode-select --install".into()),
+        });
+    }
+
+    // 2. Homebrew.
+    let brew_ok = deps.runner.which("brew").is_some();
+    checks.push(DoctorCheck {
+        name: "Homebrew".into(),
+        ok: brew_ok,
+        detail: if brew_ok { "found on PATH".into() } else { "missing".into() },
+        fix: (!brew_ok).then(|| {
+            "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+                .into()
+        }),
+    });
+
+    // 3. Git.
+    let git_ok = deps.runner.which("git").is_some();
+    checks.push(DoctorCheck {
+        name: "Git".into(),
+        ok: git_ok,
+        detail: if git_ok {
+            "found on PATH".into()
+        } else {
+            "missing".into()
+        },
+        fix: (!git_ok).then(|| "xcode-select --install".into()),
+    });
+
+    // 4. Rust / rustup.
+    let rust_ok = deps.runner.which("cargo").is_some();
+    checks.push(DoctorCheck {
+        name: "Cargo / rustup".into(),
+        ok: rust_ok,
+        detail: if rust_ok {
+            "found on PATH".into()
+        } else {
+            "missing".into()
+        },
+        fix: (!rust_ok)
+            .then(|| "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh".into()),
+    });
+
+    // 5. uv.
+    let uv_ok = deps.runner.which("uv").is_some();
+    checks.push(DoctorCheck {
+        name: "uv".into(),
+        ok: uv_ok,
+        detail: if uv_ok {
+            "found on PATH".into()
+        } else {
+            "missing".into()
+        },
+        fix: (!uv_ok).then(|| "brew install uv".into()),
+    });
+
+    // 6. Go.
+    let go_ok = deps.runner.which("go").is_some();
+    checks.push(DoctorCheck {
+        name: "Go".into(),
+        ok: go_ok,
+        detail: if go_ok {
+            "found on PATH".into()
+        } else {
+            "missing".into()
+        },
+        fix: (!go_ok).then(|| "brew install go".into()),
+    });
+
+    // 7. Config repository exists.
+    let repo_dir = resolve_repo_dir(cli, deps.fs.as_ref());
+    let repo_ok = deps.fs.is_dir(&repo_dir);
+    checks.push(DoctorCheck {
+        name: "Config repository".into(),
+        ok: repo_ok,
+        detail: repo_dir.display().to_string(),
+        fix: (!repo_ok).then(|| format!("lapctl init --repo {}", repo_dir.display())),
+    });
+
+    write_doctor(out, &checks, style, cli.json)?;
+    if checks.iter().all(|c| c.ok) {
+        Ok(EXIT_OK)
+    } else {
+        Ok(EXIT_CHANGES_OR_DRIFT)
+    }
+}
+
+/// `lapctl scan`
+pub fn cmd_scan(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    staged: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let repo_dir = resolve_repo_dir(cli, deps.fs.as_ref());
+    let findings = if staged {
+        scan_staged_files(&repo_dir, deps.runner.as_ref(), deps.fs.as_ref())?
+    } else {
+        scan_repo(&repo_dir, deps.fs.as_ref())?
+    };
+
+    if cli.json {
+        #[derive(Serialize)]
+        struct Envelope {
+            schema_version: u32,
+            clean: bool,
+            findings: Vec<lapctl_secrets::ScanFinding>,
+        }
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&Envelope {
+                schema_version: 1,
+                clean: findings.is_empty(),
+                findings: findings.clone(),
+            })?
+        )?;
+    } else if findings.is_empty() {
+        writeln!(out, "Secret scan clean. No secrets found.")?;
+    } else {
+        writeln!(out, "Found {} potential secret issue(s):", findings.len())?;
+        for f in &findings {
+            if f.line == 0 {
+                writeln!(out, "  ! {} ({})", f.path, f.rule)?;
+            } else {
+                writeln!(out, "  ! {}:{} ({})", f.path, f.line, f.rule)?;
+            }
+        }
+    }
+
+    if findings.is_empty() {
+        Ok(EXIT_OK)
+    } else {
+        Ok(EXIT_ERROR)
+    }
+}
+
+/// `lapctl completions`
+pub fn cmd_completions(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    shell: ShellKind,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    let mut cmd = Cli::command();
+    let target = match shell {
+        ShellKind::Zsh => Shell::Zsh,
+        ShellKind::Bash => Shell::Bash,
+    };
+    clap_complete::generate(target, &mut cmd, "lapctl", out);
+
+    // Append resource IDs from the active repo config as a completion helper comment/list.
+    if let Ok(cfg) = load_repo_config(cli, deps) {
+        let mut ids: Vec<String> = cfg
+            .packages
+            .iter()
+            .map(|p| p.resource_id().to_string())
+            .collect();
+        for df in &cfg.dotfiles {
+            ids.push(ResourceId::file(&df.path).to_string());
+        }
+        ids.sort();
+        if !ids.is_empty() {
+            writeln!(out, "\n# lapctl configured resource IDs: {}", ids.join(" "))?;
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// `lapctl schema`
+pub fn cmd_schema(out: &mut dyn Write) -> anyhow::Result<i32> {
+    let schema = export_json_schema();
+    writeln!(out, "{}", serde_json::to_string_pretty(&schema)?)?;
+    Ok(EXIT_OK)
+}

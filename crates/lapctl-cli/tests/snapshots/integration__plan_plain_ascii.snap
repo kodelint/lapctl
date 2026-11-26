@@ -1,0 +1,20 @@
+---
+source: crates/lapctl-cli/tests/integration.rs
+expression: normalized_plain
+---
+Observing 10 resources... done (0.0s)
+
+Packages
+  + pkg:brew:jq                   1.8.1
+  + pkg:uv:ruff                   0.8.4
+  + pkg:cargo:ripgrep             14.1.1
+Dotfiles
+  + file:~/.config/starship.toml  copy from files/starship.toml
+  + file:~/.gitconfig             render from files/git/.gitconfig.tmpl
+  + file:~/.zshrc                 link -> files/zsh/.zshrc
+Secrets
+  ! secret:GITHUB_TOKEN           missing -> lapctl secrets set GITHUB_TOKEN
+  ~ shell_hook:zsh                ensure secrets loader block in ~/.zshrc
+
+Plan: 6 to install, 1 to change, 0 to remove, 1 need you.
+Run lapctl apply to execute.

@@ -26,10 +26,10 @@ Status values: `todo`, `in_progress`, `blocked`, `done`.
 
 | Task | Workstream | Status | Notes |
 | --- | --- | --- | --- |
-| Implement secrets file parser, shell loader hook, deny-list, and `scan` | WS-E | todo | `secrecy`/`zeroize`, pre-commit hook, <10 ms shell startup target |
-| Implement macOS plist import/export and `capture` | WS-C | todo | `defaults import/export`, `ignore_keys`, secret deny-list enforcement |
-| Wire full CLI commands and UX standards | WS-D | todo | `clap`, `miette`, `similar`, `indicatif`, `dialoguer`, `clap_complete`, `insta` snapshots |
-| Integration test suite and secret-leak release gate | M2 | todo | Temp HOME + fake `CommandRunner`, canary value checks |
+| Implement secrets file parser, shell loader hook, deny-list, and `scan` | WS-E | done | `secrecy`/`zeroize`, pre-commit hook, TTY guard, safe POSIX quoting |
+| Implement macOS plist import/export and `capture` | WS-C | done | `defaults import/export`, `ignore_keys`, secret deny-list enforcement |
+| Wire full CLI commands and UX standards | WS-D | done | `clap`, `miette`, `similar`, `dialoguer`, `clap_complete`, `insta` snapshots |
+| Integration test suite and secret-leak release gate | M2 | done | Idempotency, two-machine fingerprint, and canary secret-leak tests passing |
 
 ## M3: Hardening
 

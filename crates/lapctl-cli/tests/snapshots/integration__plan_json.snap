@@ -1,0 +1,112 @@
+---
+source: crates/lapctl-cli/tests/integration.rs
+expression: json_val
+---
+{
+  "actions": [
+    {
+      "action": "install",
+      "dependencies": [],
+      "destructive": false,
+      "detail": null,
+      "id": "file:~/.config/starship.toml",
+      "kind": "dotfile",
+      "needs_sudo": false,
+      "remediation": null,
+      "summary": "copy from files/starship.toml"
+    },
+    {
+      "action": "install",
+      "dependencies": [],
+      "destructive": false,
+      "detail": null,
+      "id": "file:~/.gitconfig",
+      "kind": "dotfile",
+      "needs_sudo": false,
+      "remediation": null,
+      "summary": "render from files/git/.gitconfig.tmpl"
+    },
+    {
+      "action": "install",
+      "dependencies": [],
+      "destructive": false,
+      "detail": null,
+      "id": "file:~/.zshrc",
+      "kind": "dotfile",
+      "needs_sudo": false,
+      "remediation": null,
+      "summary": "link -> files/zsh/.zshrc"
+    },
+    {
+      "action": "install",
+      "dependencies": [],
+      "destructive": false,
+      "detail": null,
+      "id": "pkg:brew:jq",
+      "kind": "package",
+      "needs_sudo": false,
+      "remediation": null,
+      "summary": "1.8.1"
+    },
+    {
+      "action": "needs_attention",
+      "dependencies": [],
+      "destructive": false,
+      "detail": null,
+      "id": "secret:GITHUB_TOKEN",
+      "kind": "secret",
+      "needs_sudo": false,
+      "remediation": "lapctl secrets set GITHUB_TOKEN",
+      "summary": "missing"
+    },
+    {
+      "action": "update",
+      "dependencies": [
+        "file:~/.zshrc"
+      ],
+      "destructive": false,
+      "detail": null,
+      "id": "shell_hook:zsh",
+      "kind": "shell_hook",
+      "needs_sudo": false,
+      "remediation": null,
+      "summary": "ensure secrets loader block in ~/.zshrc"
+    },
+    {
+      "action": "install",
+      "dependencies": [
+        "toolchain:python"
+      ],
+      "destructive": false,
+      "detail": null,
+      "id": "pkg:uv:ruff",
+      "kind": "package",
+      "needs_sudo": false,
+      "remediation": null,
+      "summary": "0.8.4"
+    },
+    {
+      "action": "install",
+      "dependencies": [
+        "toolchain:rust"
+      ],
+      "destructive": false,
+      "detail": null,
+      "id": "pkg:cargo:ripgrep",
+      "kind": "package",
+      "needs_sudo": false,
+      "remediation": null,
+      "summary": "14.1.1"
+    }
+  ],
+  "counts": {
+    "needs_attention": 1,
+    "to_change": 1,
+    "to_install": 6,
+    "to_remove": 0,
+    "warnings": 0
+  },
+  "duration_ms": 0,
+  "observed_count": 10,
+  "schema_version": 1
+}

@@ -1,0 +1,14 @@
+---
+source: crates/lapctl-cli/tests/integration.rs
+expression: overview
+---
+lapctl: reproducible macOS laptop setup from a git repo.
+
+Common commands:
+  lapctl plan       Preview changes against lapctl.lock
+  lapctl apply      Apply planned changes with backups
+  lapctl status     Check drift and resolve local edits
+  lapctl lock       Resolve versions into lapctl.lock
+  lapctl secrets    Manage local secrets and shell hook
+
+Run `lapctl --help` for all commands and options.
