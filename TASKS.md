@@ -1,0 +1,49 @@
+# lapctl Tasks
+
+Status values: `todo`, `in_progress`, `blocked`, `done`.
+
+## M0: Contracts, Schema, and CI
+
+| Task | Workstream | Status | Notes |
+| --- | --- | --- | --- |
+| Select maintained YAML crate and write ADR | M0 | todo | Replace archived `serde_yaml` |
+| Set up Cargo workspace and shared lints | M0 | todo | Clippy pedantic, deny `unsafe_code` |
+| Define `lapctl-core` traits and types | M0 | todo | `Resource`, `Action`, `Installer`, `SecretProvider`, `CommandRunner`, `Fs`, errors; freeze after M0 gate |
+| Implement `lapctl-config` schema and JSON Schema export | M0 | todo | Includes profiles, host overlays, strict unknown-key rejection |
+| Scaffold remaining workspace crates | M0 | todo | `lapctl-lock`, `lapctl-state`, `lapctl-installers`, `lapctl-files`, `lapctl-secrets`, `lapctl-cli` |
+| Add CI workflow | M0 | todo | `cargo fmt --check`, `cargo clippy -- -D warnings`, tests, `cargo audit`, `cargo deny` |
+
+## M1: Engine and Installers
+
+| Task | Workstream | Status | Notes |
+| --- | --- | --- | --- |
+| Implement `cargo`, `uv`, and `go` installers with fixture tests | WS-A | todo | Batched observation and toolchain dependencies |
+| Implement `brew` and `url` installers with fixture tests | WS-B | todo | Archives, GitHub release shortcut, SHA256 check, quarantine strip, dmg/pkg |
+| Implement dotfiles `link`, `render`, and `copy` with drift detection | WS-C | todo | Uses last-written hashes from `state.json` |
+| Implement lock, state, planner, and executor | WS-D | todo | Dependency graph, per-resource failure handling, fake-runner `plan` end to end |
+
+## M2: Apps, Secrets, and CLI
+
+| Task | Workstream | Status | Notes |
+| --- | --- | --- | --- |
+| Implement secrets file parser, shell loader hook, deny-list, and `scan` | WS-E | todo | `secrecy`/`zeroize`, pre-commit hook, <10 ms shell startup target |
+| Implement macOS plist import/export and `capture` | WS-C | todo | `defaults import/export`, `ignore_keys`, secret deny-list enforcement |
+| Wire full CLI commands and UX standards | WS-D | todo | `clap`, `miette`, `similar`, `indicatif`, `dialoguer`, `clap_complete`, `insta` snapshots |
+| Integration test suite and secret-leak release gate | M2 | todo | Temp HOME + fake `CommandRunner`, canary value checks |
+
+## M3: Hardening
+
+| Task | Workstream | Status | Notes |
+| --- | --- | --- | --- |
+| Implement `doctor`, `fingerprint --diff`, and `status --unmanaged` | M3 | todo | v1 scope beyond core |
+| Implement post-install hooks with `creates`/`unless` guards | M3 | todo | Idempotent post-install steps |
+| Write `scripts/bootstrap.sh` and release workflow for static binaries | M3 | todo | Apple Silicon (`aarch64-apple-darwin`) for v1 |
+| Verify all CLI UX rules against `tests/ux-scenarios.md` | M3 | todo | Terminal, pipe, and `--json` snapshot variants |
+| End-to-end macOS VM tests | M3 | todo | Fresh apply, no-op rerun, two-VM matching fingerprint |
+| Write `README.md` | M3 | todo | Bootstrap one-liner, quickstart, generated config reference, exit codes |
+
+## M4: Dogfood
+
+| Task | Workstream | Status | Notes |
+| --- | --- | --- | --- |
+| Migrate host laptop with `capture` and validate on wiped VM | M4 | todo | Owner: Roy |

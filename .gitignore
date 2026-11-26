@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# macOS metadata
+.DS_Store
+
+# Test and profiling artifacts
+*.profraw
+
+# Local state and secrets (never commit)
+state.json
+secrets.env
+*.secret
+*.key
+.env
+.env.*
