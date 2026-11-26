@@ -405,7 +405,9 @@ fn try_fast_secrets_env(args: &[String]) -> Option<i32> {
         eprintln!("error: HOME is not set");
         return Some(EXIT_ERROR);
     };
-    let path = fs.expand_tilde("~/.config/lapctl/secrets.env");
+    let raw_secrets_path = fast_read_secrets_file_path(&fs)
+        .unwrap_or_else(|| "~/.config/lapctl/secrets.env".to_string());
+    let path = fs.expand_tilde(&raw_secrets_path);
     if !fs.exists(&path) {
         return Some(EXIT_OK);
     }
@@ -524,6 +526,22 @@ fn render_miette_clone(err: &lapctl_config::ConfigError) -> lapctl_config::Confi
             }
         }
     }
+}
+
+/// Lightweight single-line lookup of `secrets_file:` from `~/devbox/secrets.yaml` for the fast path.
+fn fast_read_secrets_file_path(fs: &dyn Fs) -> Option<String> {
+    let secrets_yaml = fs.expand_tilde("~/devbox/secrets.yaml");
+    let content = fs.read_to_string(&secrets_yaml).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("secrets_file:") {
+            let val = rest.trim().trim_matches(['"', '\'']);
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Resolve the active repository directory (`--repo` or `~/devbox`).
