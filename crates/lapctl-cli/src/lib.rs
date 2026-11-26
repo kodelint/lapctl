@@ -335,33 +335,13 @@ pub fn init_tracing(verbose: u8) {
 
 /// Parse CLI args from `std::env::args` and execute with host dependencies.
 pub fn run_cli() -> i32 {
-    let cli = Cli::parse();
-
-    // Ultra-fast path for `lapctl secrets env` to stay well under 10 ms on every shell startup.
-    if let Some(Commands::Secrets(SecretsCommands::Env {
-        shell,
-        unsafe_print,
-    })) = &cli.command
-    {
-        let Ok(deps) = RuntimeDeps::host() else {
-            eprintln!("error: HOME is not set");
-            return EXIT_ERROR;
-        };
-        return match commands::cmd_secrets_env(
-            &cli,
-            &deps,
-            (*shell).into(),
-            *unsafe_print,
-            &mut std::io::stdout(),
-        ) {
-            Ok(code) => code,
-            Err(err) => {
-                eprintln!("error: {err}");
-                EXIT_ERROR
-            }
-        };
+    // Zero-overhead fast path for shell startup (`eval "$(lapctl secrets env --shell zsh)"`).
+    let raw_args: Vec<String> = std::env::args().collect();
+    if let Some(code) = try_fast_secrets_env(&raw_args) {
+        return code;
     }
 
+    let cli = Cli::parse_from(raw_args);
     init_tracing(cli.verbose);
 
     let deps = match RuntimeDeps::host() {
@@ -375,6 +355,75 @@ pub fn run_cli() -> i32 {
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
     execute(&cli, &deps, &mut stdout, &mut stderr)
+}
+
+fn try_fast_secrets_env(args: &[String]) -> Option<i32> {
+    // Matches: `lapctl secrets env [--shell zsh|bash] [--unsafe-print]` with no `--repo` flag.
+    if args.get(1).map(String::as_str) != Some("secrets")
+        || args.get(2).map(String::as_str) != Some("env")
+    {
+        return None;
+    }
+    if std::env::var_os("LAPCTL_REPO").is_some()
+        || args
+            .iter()
+            .any(|a| a == "--repo" || a.starts_with("--repo="))
+    {
+        return None;
+    }
+
+    let mut shell = ShellKind::Zsh;
+    let mut unsafe_print = false;
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--shell" => {
+                match args.get(i + 1).map(String::as_str) {
+                    Some("zsh") => shell = ShellKind::Zsh,
+                    Some("bash") => shell = ShellKind::Bash,
+                    _ => return None,
+                }
+                i += 2;
+            }
+            "--unsafe-print" => {
+                unsafe_print = true;
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+
+    if std::io::stdout().is_terminal() && !unsafe_print {
+        eprintln!(
+            "error: refusing to print secret values to an interactive terminal; run inside `eval \"$(lapctl secrets env --shell {})\"` or pass `--unsafe-print`",
+            shell.as_str()
+        );
+        return Some(EXIT_ERROR);
+    }
+
+    let Ok(fs) = LocalFs::from_env() else {
+        eprintln!("error: HOME is not set");
+        return Some(EXIT_ERROR);
+    };
+    let path = fs.expand_tilde("~/.config/lapctl/secrets.env");
+    if !fs.exists(&path) {
+        return Some(EXIT_OK);
+    }
+    match lapctl_secrets::SecretStore::load(&fs, &path) {
+        Ok(store) => {
+            let rendered = store.render_shell_exports(shell);
+            if let Err(err) = std::io::Write::write_all(&mut std::io::stdout(), rendered.as_bytes())
+            {
+                eprintln!("error: {err}");
+                return Some(EXIT_ERROR);
+            }
+            Some(EXIT_OK)
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            Some(EXIT_ERROR)
+        }
+    }
 }
 
 /// Execute a parsed [`Cli`] command with injected dependencies and output writers.

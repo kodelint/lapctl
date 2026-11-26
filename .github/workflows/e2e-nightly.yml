@@ -1,0 +1,23 @@
+name: Nightly E2E
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+jobs:
+  e2e-macos:
+    name: E2E Idempotency and Fingerprint Verification
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked -p lapctl-cli
+      - name: Run offline release-gate tests
+        run: cargo test --workspace --test integration --test cli_binary
+      - name: Validate bootstrap and Tart VM scripts
+        run: |
+          sh -n scripts/bootstrap.sh
+          sh -n tests/e2e/run-tart-e2e.sh

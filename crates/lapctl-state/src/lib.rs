@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use lapctl_core::{ApplyOutcome, CoreError, CoreResult, Fs, ResourceId, ResourceKind};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 /// Current schema version for `state.json`.
 pub const STATE_SCHEMA_VERSION: u32 = 1;
@@ -84,7 +85,9 @@ impl StateFile {
         kind: ResourceKind,
         metadata: BTreeMap<String, String>,
     ) {
-        let now = Utc::now().to_rfc3339();
+        let now = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
         let entry = self
             .resources
             .entry(outcome.id.clone())
@@ -155,7 +158,17 @@ pub fn backup_file(
         }
     }
 
-    let timestamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+    let now = OffsetDateTime::now_utc();
+    let timestamp = format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}{:03}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.millisecond()
+    );
     let rel = source_path
         .strip_prefix(fs.home_dir())
         .or_else(|_| source_path.strip_prefix("/"))

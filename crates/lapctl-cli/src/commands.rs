@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
-use chrono::Utc;
 use clap::CommandFactory;
 use clap_complete::Shell;
 use lapctl_config::{
@@ -26,6 +25,7 @@ use lapctl_secrets::{
 use lapctl_state::StateFile;
 use secrecy::SecretString;
 use serde::Serialize;
+use time::OffsetDateTime;
 
 use crate::assemble::assemble_resources;
 use crate::output::{
@@ -270,7 +270,20 @@ pub fn cmd_plan(
 
     let require_lock = !cfg.packages.is_empty();
     let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, require_lock)?;
+
+    let spinner = if deps.stdout_is_tty && !cli.json {
+        let pb = indicatif::ProgressBar::new_spinner();
+        pb.set_message(format!("Observing {} resources...", resources.len()));
+        pb.enable_steady_tick(std::time::Duration::from_millis(80));
+        Some(pb)
+    } else {
+        None
+    };
+
     let raw_plan = Engine::plan(&resources, &ctx)?;
+    if let Some(pb) = spinner {
+        pb.finish_and_clear();
+    }
     let plan = raw_plan.filter(only, skip);
 
     write_plan(out, &plan, style, cli.json, full)?;
@@ -305,7 +318,20 @@ pub fn cmd_apply(
 
     let require_lock = !cfg.packages.is_empty();
     let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, require_lock)?;
+
+    let spinner = if deps.stdout_is_tty && !cli.json {
+        let pb = indicatif::ProgressBar::new_spinner();
+        pb.set_message(format!("Observing {} resources...", resources.len()));
+        pb.enable_steady_tick(std::time::Duration::from_millis(80));
+        Some(pb)
+    } else {
+        None
+    };
+
     let raw_plan = Engine::plan(&resources, &ctx)?;
+    if let Some(pb) = spinner {
+        pb.finish_and_clear();
+    }
     let plan = raw_plan.filter(only, skip);
 
     if !plan.has_executable_actions() {
@@ -325,30 +351,8 @@ pub fn cmd_apply(
         write_plan(err_out, &plan, style, false, false)?;
     }
 
-    // Confirm before mutating the machine.
-    if !yes {
-        if !deps.stdin_is_tty || !deps.stdout_is_tty {
-            bail!("refusing to prompt without an interactive TTY; pass `--yes` to apply");
-        }
-        let has_destructive = plan.actions.iter().any(|a| a.destructive);
-        if has_destructive {
-            let typed: String = dialoguer::Input::new()
-                .with_prompt("Destructive overwrite planned. Type `overwrite` to confirm")
-                .interact_text()?;
-            if typed.trim() != "overwrite" {
-                writeln!(out, "Aborted. No changes were made.")?;
-                return Ok(EXIT_OK);
-            }
-        } else {
-            let confirmed = dialoguer::Confirm::new()
-                .with_prompt("Execute this plan?")
-                .default(false)
-                .interact()?;
-            if !confirmed {
-                writeln!(out, "Aborted. No changes were made.")?;
-                return Ok(EXIT_OK);
-            }
-        }
+    if !yes && !confirm_apply(deps, &plan, out)? {
+        return Ok(EXIT_OK);
     }
 
     let kind_by_id: BTreeMap<ResourceId, ResourceKind> = resources
@@ -357,7 +361,55 @@ pub fn cmd_apply(
         .collect();
 
     let report = Engine::apply(&resources, &plan, &ctx);
+    persist_apply_artifacts(cli, deps, &cfg, &ctx, &mut state, &kind_by_id, &report)?;
+    write_apply_report(out, &report, style, cli.json)?;
 
+    if report.has_failures() {
+        Ok(EXIT_ERROR)
+    } else {
+        Ok(EXIT_OK)
+    }
+}
+
+fn confirm_apply(
+    deps: &RuntimeDeps,
+    plan: &lapctl_core::Plan,
+    out: &mut dyn Write,
+) -> anyhow::Result<bool> {
+    if !deps.stdin_is_tty || !deps.stdout_is_tty {
+        bail!("refusing to prompt without an interactive TTY; pass `--yes` to apply");
+    }
+    let has_destructive = plan.actions.iter().any(|a| a.destructive);
+    if has_destructive {
+        let typed: String = dialoguer::Input::new()
+            .with_prompt("Destructive overwrite planned. Type `overwrite` to confirm")
+            .interact_text()?;
+        if typed.trim() != "overwrite" {
+            writeln!(out, "Aborted. No changes were made.")?;
+            return Ok(false);
+        }
+    } else {
+        let confirmed = dialoguer::Confirm::new()
+            .with_prompt("Execute this plan?")
+            .default(false)
+            .interact()?;
+        if !confirmed {
+            writeln!(out, "Aborted. No changes were made.")?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn persist_apply_artifacts(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    cfg: &LoadedConfig,
+    ctx: &lapctl_core::Ctx,
+    state: &mut StateFile,
+    kind_by_id: &BTreeMap<ResourceId, ResourceKind>,
+    report: &lapctl_core::ApplyReport,
+) -> anyhow::Result<()> {
     for res in &report.results {
         if let ResourceResult::Applied(outcome) = res
             && outcome.changed
@@ -371,25 +423,38 @@ pub fn cmd_apply(
     }
     state.save(deps.fs.as_ref(), &ctx.state_file())?;
 
-    // Write structured apply log to ~/.local/state/lapctl/logs/<timestamp>.log (never secrets).
     let log_dir = ctx.state_dir.join("logs");
-    let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let now = OffsetDateTime::now_utc();
+    let ts = format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
     let log_path = log_dir.join(format!("{ts}.log"));
     let mut log_buf = Vec::new();
     let plain_style = RenderStyle {
         color: false,
         unicode: false,
     };
-    let _ = write_apply_report(&mut log_buf, &report, &plain_style, false);
+    let _ = write_apply_report(&mut log_buf, report, &plain_style, false);
     let _ = deps.fs.write(&log_path, &log_buf);
 
-    write_apply_report(out, &report, style, cli.json)?;
-
-    if report.has_failures() {
-        Ok(EXIT_ERROR)
-    } else {
-        Ok(EXIT_OK)
+    let comp_dir = ctx.fs.expand_tilde("~/.local/share/lapctl/completions");
+    for shell in &cfg.secrets.shells {
+        let mut buf = Vec::new();
+        if cmd_completions(cli, deps, *shell, &mut buf).is_ok() {
+            let file_name = match shell {
+                ShellKind::Zsh => "_lapctl",
+                ShellKind::Bash => "lapctl.bash",
+            };
+            let _ = deps.fs.write(&comp_dir.join(file_name), &buf);
+        }
     }
+    Ok(())
 }
 
 /// `lapctl status`
@@ -980,72 +1045,58 @@ pub fn cmd_doctor(
         });
     }
 
-    // 2. Homebrew.
-    let brew_ok = deps.runner.which("brew").is_some();
+    checks.push(check_binary(
+        deps,
+        "Homebrew",
+        "brew",
+        "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"",
+    ));
+    checks.push(check_binary(deps, "Git", "git", "xcode-select --install"));
+    checks.push(check_binary(
+        deps,
+        "Cargo / rustup",
+        "cargo",
+        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+    ));
+    checks.push(check_binary(deps, "uv", "uv", "brew install uv"));
+    checks.push(check_binary(deps, "Go", "go", "brew install go"));
+
+    // 7. Disk space (>= 5 GB free on HOME filesystem).
+    let home_str = deps.fs.home_dir().display().to_string();
+    let df_out = deps
+        .runner
+        .run(&CommandSpec::new("df").args(["-Pk", &home_str]));
+    let (disk_ok, disk_detail) = match df_out {
+        Ok(o) if o.success() => parse_df_avail_gb(&o.stdout_str()).map_or_else(
+            || (true, "available".to_string()),
+            |gb| (gb >= 5, format!("{gb} GB free")),
+        ),
+        _ => (false, "unable to check disk space".to_string()),
+    };
     checks.push(DoctorCheck {
-        name: "Homebrew".into(),
-        ok: brew_ok,
-        detail: if brew_ok { "found on PATH".into() } else { "missing".into() },
-        fix: (!brew_ok).then(|| {
-            "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
-                .into()
-        }),
+        name: "Disk space".into(),
+        ok: disk_ok,
+        detail: disk_detail,
+        fix: (!disk_ok).then(|| "free at least 5 GB on your home volume".into()),
     });
 
-    // 3. Git.
-    let git_ok = deps.runner.which("git").is_some();
+    // 8. Network connectivity to GitHub API.
+    let net_ok = deps
+        .runner
+        .run(&CommandSpec::new("curl").args(["-fsSI", "--max-time", "3", "https://api.github.com"]))
+        .is_ok_and(|o| o.success());
     checks.push(DoctorCheck {
-        name: "Git".into(),
-        ok: git_ok,
-        detail: if git_ok {
-            "found on PATH".into()
+        name: "Network".into(),
+        ok: net_ok,
+        detail: if net_ok {
+            "github.com reachable".into()
         } else {
-            "missing".into()
+            "unable to reach api.github.com".into()
         },
-        fix: (!git_ok).then(|| "xcode-select --install".into()),
+        fix: (!net_ok).then(|| "check internet connection or proxy settings".into()),
     });
 
-    // 4. Rust / rustup.
-    let rust_ok = deps.runner.which("cargo").is_some();
-    checks.push(DoctorCheck {
-        name: "Cargo / rustup".into(),
-        ok: rust_ok,
-        detail: if rust_ok {
-            "found on PATH".into()
-        } else {
-            "missing".into()
-        },
-        fix: (!rust_ok)
-            .then(|| "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh".into()),
-    });
-
-    // 5. uv.
-    let uv_ok = deps.runner.which("uv").is_some();
-    checks.push(DoctorCheck {
-        name: "uv".into(),
-        ok: uv_ok,
-        detail: if uv_ok {
-            "found on PATH".into()
-        } else {
-            "missing".into()
-        },
-        fix: (!uv_ok).then(|| "brew install uv".into()),
-    });
-
-    // 6. Go.
-    let go_ok = deps.runner.which("go").is_some();
-    checks.push(DoctorCheck {
-        name: "Go".into(),
-        ok: go_ok,
-        detail: if go_ok {
-            "found on PATH".into()
-        } else {
-            "missing".into()
-        },
-        fix: (!go_ok).then(|| "brew install go".into()),
-    });
-
-    // 7. Config repository exists.
+    // 9. Config repository exists.
     let repo_dir = resolve_repo_dir(cli, deps.fs.as_ref());
     let repo_ok = deps.fs.is_dir(&repo_dir);
     checks.push(DoctorCheck {
@@ -1061,6 +1112,26 @@ pub fn cmd_doctor(
     } else {
         Ok(EXIT_CHANGES_OR_DRIFT)
     }
+}
+
+fn check_binary(deps: &RuntimeDeps, name: &str, bin: &str, fix: &str) -> DoctorCheck {
+    let ok = deps.runner.which(bin).is_some();
+    DoctorCheck {
+        name: name.into(),
+        ok,
+        detail: if ok {
+            "found on PATH".into()
+        } else {
+            "missing".into()
+        },
+        fix: (!ok).then(|| fix.into()),
+    }
+}
+
+fn parse_df_avail_gb(stdout: &str) -> Option<u64> {
+    let data_line = stdout.lines().nth(1)?;
+    let avail_kb: u64 = data_line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(avail_kb / (1024 * 1024))
 }
 
 /// `lapctl scan`

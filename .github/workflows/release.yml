@@ -1,0 +1,33 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    name: Build aarch64-apple-darwin
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked --target aarch64-apple-darwin -p lapctl-cli
+      - name: Package archive and checksum
+        run: |
+          mkdir -p dist
+          tar -czf dist/lapctl-aarch64-apple-darwin.tar.gz -C target/aarch64-apple-darwin/release lapctl
+          (cd dist && shasum -a 256 lapctl-aarch64-apple-darwin.tar.gz > lapctl-aarch64-apple-darwin.tar.gz.sha256)
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/lapctl-aarch64-apple-darwin.tar.gz
+            dist/lapctl-aarch64-apple-darwin.tar.gz.sha256

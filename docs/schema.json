@@ -1,0 +1,850 @@
+{
+  "$defs": {
+    "AppConfig": {
+      "additionalProperties": false,
+      "description": "Single application entry combining optional package installation, config files, and plists.",
+      "properties": {
+        "files": {
+          "default": [],
+          "description": "Managed configuration files for this app.",
+          "items": {
+            "$ref": "#/$defs/DotfileConfig"
+          },
+          "type": "array"
+        },
+        "hooks": {
+          "default": [],
+          "description": "App-specific guarded post-install hooks.",
+          "items": {
+            "$ref": "#/$defs/PostInstallHookConfig"
+          },
+          "type": "array"
+        },
+        "install": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AppInstallConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional package installation details."
+        },
+        "name": {
+          "description": "Application name.",
+          "type": "string"
+        },
+        "plist": {
+          "default": [],
+          "description": "Managed macOS preference plist domains.",
+          "items": {
+            "$ref": "#/$defs/PlistConfig"
+          },
+          "type": "array"
+        },
+        "process_name": {
+          "default": null,
+          "description": "Optional macOS process name to check before modifying app state.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "AppInstallConfig": {
+      "additionalProperties": false,
+      "description": "Installation details embedded inside an [`AppConfig`].",
+      "properties": {
+        "asset": {
+          "default": null,
+          "description": "Optional asset pattern.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bin": {
+          "default": null,
+          "description": "Optional binary name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cask": {
+          "default": false,
+          "description": "Install as a Homebrew cask.",
+          "type": "boolean"
+        },
+        "features": {
+          "default": [],
+          "description": "Optional Cargo features.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "git": {
+          "default": null,
+          "description": "Optional Git URL for Cargo.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "github": {
+          "default": null,
+          "description": "Optional GitHub `owner/repo`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installer": {
+          "$ref": "#/$defs/InstallerKind",
+          "description": "Installer backend."
+        },
+        "module": {
+          "default": null,
+          "description": "Optional Go module path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "package": {
+          "default": null,
+          "description": "Optional package name override (defaults to `app.name`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "python": {
+          "default": null,
+          "description": "Optional Python pin for `uv`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "default": null,
+          "description": "Optional SHA256 pin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tap": {
+          "default": null,
+          "description": "Optional Homebrew tap.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "default": null,
+          "description": "Optional URL template.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "default": null,
+          "description": "Optional version constraint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "installer"
+      ],
+      "type": "object"
+    },
+    "AppsFile": {
+      "additionalProperties": false,
+      "description": "Contents of `apps.yaml`.",
+      "properties": {
+        "apps": {
+          "default": [],
+          "description": "Managed CLI and desktop applications.",
+          "items": {
+            "$ref": "#/$defs/AppConfig"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "DotfileConfig": {
+      "additionalProperties": false,
+      "description": "Single dotfile or app config file entry.",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/FileMode",
+          "default": "link",
+          "description": "Delivery mode (`link`, `render`, or `copy`)."
+        },
+        "path": {
+          "description": "Destination path on the laptop (for example `~/.zshrc`).",
+          "type": "string"
+        },
+        "permissions": {
+          "default": null,
+          "description": "Optional octal permission string (for example `\"0644\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "Source path relative to the repository root (for example `files/zsh/.zshrc`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "source"
+      ],
+      "type": "object"
+    },
+    "DotfilesFile": {
+      "additionalProperties": false,
+      "description": "Contents of `dotfiles.yaml`.",
+      "properties": {
+        "dotfiles": {
+          "default": [],
+          "description": "Managed regular dotfiles.",
+          "items": {
+            "$ref": "#/$defs/DotfileConfig"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "FileMode": {
+      "description": "Delivery mode for dotfiles and app configuration files.",
+      "oneOf": [
+        {
+          "const": "link",
+          "description": "Create a symlink pointing into the config repository (default).",
+          "type": "string"
+        },
+        {
+          "const": "render",
+          "description": "Render a `MiniJinja` template with profile variables and write a real file.",
+          "type": "string"
+        },
+        {
+          "const": "copy",
+          "description": "Copy the file verbatim and track its SHA256 hash.",
+          "type": "string"
+        }
+      ]
+    },
+    "IncludesConfig": {
+      "additionalProperties": false,
+      "description": "Included sub-config file paths relative to the repository root.",
+      "properties": {
+        "apps": {
+          "default": "apps.yaml",
+          "description": "Applications and plists YAML file.",
+          "type": "string"
+        },
+        "dotfiles": {
+          "default": "dotfiles.yaml",
+          "description": "Regular dotfiles YAML file.",
+          "type": "string"
+        },
+        "packages": {
+          "default": "packages.yaml",
+          "description": "Packages and toolchains YAML file.",
+          "type": "string"
+        },
+        "secrets": {
+          "default": "secrets.yaml",
+          "description": "Secret requirements YAML file.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "InstallerKind": {
+      "description": "Supported package manager backends.",
+      "oneOf": [
+        {
+          "const": "cargo",
+          "description": "Rust crates installed via `cargo install`.",
+          "type": "string"
+        },
+        {
+          "const": "brew",
+          "description": "Homebrew formulae and casks.",
+          "type": "string"
+        },
+        {
+          "const": "uv",
+          "description": "Python CLI tools installed via `uv tool install`.",
+          "type": "string"
+        },
+        {
+          "const": "go",
+          "description": "Go binaries installed via `go install`.",
+          "type": "string"
+        },
+        {
+          "const": "url",
+          "description": "Direct download from a URL or GitHub release.",
+          "type": "string"
+        }
+      ]
+    },
+    "PackageConfig": {
+      "additionalProperties": false,
+      "description": "Single package entry in `packages.yaml`.",
+      "properties": {
+        "asset": {
+          "default": null,
+          "description": "Asset filename pattern for GitHub releases.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bin": {
+          "default": null,
+          "description": "Binary filename to extract from an archive.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cask": {
+          "default": false,
+          "description": "Install as a Homebrew cask when true.",
+          "type": "boolean"
+        },
+        "features": {
+          "default": [],
+          "description": "Cargo feature flags.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "git": {
+          "default": null,
+          "description": "Optional Git URL for Cargo packages.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "github": {
+          "default": null,
+          "description": "GitHub `owner/repo` release shortcut.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installer": {
+          "$ref": "#/$defs/InstallerKind",
+          "description": "Installer backend (`cargo`, `brew`, `uv`, `go`, `url`)."
+        },
+        "module": {
+          "default": null,
+          "description": "Go module path for `go install`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Package or binary name.",
+          "type": "string"
+        },
+        "python": {
+          "default": null,
+          "description": "Python version override for `uv`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "default": null,
+          "description": "Optional explicit SHA256 pin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tap": {
+          "default": null,
+          "description": "Optional Homebrew tap (`owner/repo`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "default": null,
+          "description": "Download URL template (`{version}`, `{os}`, `{arch}`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "default": null,
+          "description": "Version spec (`\"14.1.1\"`, `\"latest\"`, or omitted for `brew`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "installer"
+      ],
+      "type": "object"
+    },
+    "PackagesFile": {
+      "additionalProperties": false,
+      "description": "Contents of `packages.yaml`.",
+      "properties": {
+        "hooks": {
+          "default": [],
+          "description": "Guarded post-install hooks.",
+          "items": {
+            "$ref": "#/$defs/PostInstallHookConfig"
+          },
+          "type": "array"
+        },
+        "packages": {
+          "default": [],
+          "description": "Declared packages across all installers.",
+          "items": {
+            "$ref": "#/$defs/PackageConfig"
+          },
+          "type": "array"
+        },
+        "toolchains": {
+          "$ref": "#/$defs/ToolchainsConfig",
+          "default": {
+            "go": null,
+            "python": null,
+            "rust": null
+          },
+          "description": "Language toolchains installed before packages that depend on them."
+        }
+      },
+      "type": "object"
+    },
+    "PlistConfig": {
+      "additionalProperties": false,
+      "description": "Managed macOS preferences plist domain.",
+      "properties": {
+        "domain": {
+          "description": "macOS bundle identifier or defaults domain (for example `com.raycast.macos`).",
+          "type": "string"
+        },
+        "ignore_keys": {
+          "default": [],
+          "description": "Glob patterns of noisy keys stripped during export and comparison.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "description": "Source XML plist path relative to the repository root.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "domain",
+        "source"
+      ],
+      "type": "object"
+    },
+    "PostInstallHookConfig": {
+      "additionalProperties": false,
+      "description": "Idempotent post-install hook guarded by `creates` or `unless`.",
+      "properties": {
+        "command": {
+          "description": "Shell command to execute when the guard indicates the hook has not run yet.",
+          "type": "string"
+        },
+        "creates": {
+          "default": null,
+          "description": "Path whose existence marks this hook as already satisfied.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "depends_on": {
+          "default": [],
+          "description": "Resource IDs that must complete before this hook runs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "Stable hook name (becomes resource ID `hook:<name>`).",
+          "type": "string"
+        },
+        "unless": {
+          "default": null,
+          "description": "Shell check command that exits 0 when this hook is already satisfied.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "command"
+      ],
+      "type": "object"
+    },
+    "ProfileOverlay": {
+      "additionalProperties": false,
+      "description": "Overlay that extends the base configuration for a profile or host.",
+      "properties": {
+        "apps": {
+          "default": [],
+          "description": "Additional or overridden apps.",
+          "items": {
+            "$ref": "#/$defs/AppConfig"
+          },
+          "type": "array"
+        },
+        "dotfiles": {
+          "default": [],
+          "description": "Additional or overridden dotfiles.",
+          "items": {
+            "$ref": "#/$defs/DotfileConfig"
+          },
+          "type": "array"
+        },
+        "extends": {
+          "default": [],
+          "description": "Optional parent profiles merged before this overlay.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hooks": {
+          "default": [],
+          "description": "Additional post-install hooks.",
+          "items": {
+            "$ref": "#/$defs/PostInstallHookConfig"
+          },
+          "type": "array"
+        },
+        "includes": {
+          "default": [],
+          "description": "Extra YAML files to merge for this overlay.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "packages": {
+          "default": [],
+          "description": "Additional or overridden packages.",
+          "items": {
+            "$ref": "#/$defs/PackageConfig"
+          },
+          "type": "array"
+        },
+        "required_secrets": {
+          "default": [],
+          "description": "Extra required secret key names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "secret_files": {
+          "default": [],
+          "description": "Extra required secret files.",
+          "items": {
+            "$ref": "#/$defs/SecretFileConfig"
+          },
+          "type": "array"
+        },
+        "toolchains": {
+          "$ref": "#/$defs/ToolchainsConfig",
+          "default": {
+            "go": null,
+            "python": null,
+            "rust": null
+          },
+          "description": "Toolchain overrides."
+        },
+        "variables": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Variables overriding root variables.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ProfileSpec": {
+      "anyOf": [
+        {
+          "description": "Shorthand list of YAML overlay files or parent profile names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "$ref": "#/$defs/ProfileOverlay",
+          "description": "Inline structured overlay."
+        }
+      ],
+      "description": "Profile definition supporting either a shorthand list of included YAML files or an inline overlay."
+    },
+    "RootConfig": {
+      "additionalProperties": false,
+      "description": "Root configuration file (`lapctl.yaml`).",
+      "properties": {
+        "default_profile": {
+          "default": "base",
+          "description": "Default profile applied when `--profile` is not passed.",
+          "type": "string"
+        },
+        "hosts": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ProfileOverlay"
+          },
+          "default": {},
+          "description": "Optional per-hostname overlays (discouraged because they create host exceptions).",
+          "type": "object"
+        },
+        "includes": {
+          "$ref": "#/$defs/IncludesConfig",
+          "default": {
+            "apps": "apps.yaml",
+            "dotfiles": "dotfiles.yaml",
+            "packages": "packages.yaml",
+            "secrets": "secrets.yaml"
+          },
+          "description": "Paths to split YAML files relative to the repository root."
+        },
+        "profiles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ProfileSpec"
+          },
+          "default": {},
+          "description": "Named profiles (`base`, `work`, `personal`, etc.).",
+          "type": "object"
+        },
+        "variables": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Global template variables available in `render` dotfiles.",
+          "type": "object"
+        },
+        "version": {
+          "default": 1,
+          "description": "Schema format version (currently `1`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "RustToolchainConfig": {
+      "additionalProperties": false,
+      "description": "Rust toolchain specification.",
+      "properties": {
+        "channel": {
+          "description": "Exact rustup toolchain channel (for example `\"1.91.0\"`).",
+          "type": "string"
+        },
+        "components": {
+          "default": [],
+          "description": "Rustup components to install (for example `rustfmt`, `clippy`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "SecretFileConfig": {
+      "additionalProperties": false,
+      "description": "Unmanaged secret file requirement verified by `lapctl secrets check` and `plan`.",
+      "properties": {
+        "mode": {
+          "default": "0600",
+          "description": "Expected octal mode string (defaults to `\"0600\"`).",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path to the secret file on the laptop (for example `~/.aws/credentials`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "SecretsFile": {
+      "additionalProperties": false,
+      "description": "Contents of `secrets.yaml` (committed; holds names and paths only, never values).",
+      "properties": {
+        "required": {
+          "default": [],
+          "description": "Required environment variable names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "secret_files": {
+          "default": [],
+          "description": "Unmanaged secret files whose presence and mode are verified.",
+          "items": {
+            "$ref": "#/$defs/SecretFileConfig"
+          },
+          "type": "array"
+        },
+        "secrets_file": {
+          "default": "~/.config/lapctl/secrets.env",
+          "description": "Path to the local mode-`0600` secrets env file on the laptop.",
+          "type": "string"
+        },
+        "shells": {
+          "default": [
+            "zsh",
+            "bash"
+          ],
+          "description": "Shells where `lapctl` installs the managed loader block.",
+          "items": {
+            "$ref": "#/$defs/ShellKind"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ShellKind": {
+      "description": "Supported shells for the managed secrets loader hook.",
+      "oneOf": [
+        {
+          "const": "zsh",
+          "description": "Zsh (`~/.zshrc`).",
+          "type": "string"
+        },
+        {
+          "const": "bash",
+          "description": "Bash (`~/.bashrc` and `~/.bash_profile` on macOS).",
+          "type": "string"
+        }
+      ]
+    },
+    "ToolchainsConfig": {
+      "additionalProperties": false,
+      "description": "Declared language toolchains.",
+      "properties": {
+        "go": {
+          "default": null,
+          "description": "Pinned Go toolchain version (used via `GOTOOLCHAIN`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "python": {
+          "default": null,
+          "description": "Pinned Python version installed via `uv python install`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rust": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RustToolchainConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Rust toolchain installed via `rustup`."
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Combined schema bundle exported for editor validation and documentation.",
+  "properties": {
+    "apps": {
+      "$ref": "#/$defs/AppsFile",
+      "description": "Schema for `apps.yaml`."
+    },
+    "dotfiles": {
+      "$ref": "#/$defs/DotfilesFile",
+      "description": "Schema for `dotfiles.yaml`."
+    },
+    "packages": {
+      "$ref": "#/$defs/PackagesFile",
+      "description": "Schema for `packages.yaml`."
+    },
+    "root": {
+      "$ref": "#/$defs/RootConfig",
+      "description": "Schema for `lapctl.yaml`."
+    },
+    "secrets": {
+      "$ref": "#/$defs/SecretsFile",
+      "description": "Schema for `secrets.yaml`."
+    }
+  },
+  "required": [
+    "root",
+    "packages",
+    "dotfiles",
+    "apps",
+    "secrets"
+  ],
+  "title": "SchemaBundle",
+  "type": "object"
+}

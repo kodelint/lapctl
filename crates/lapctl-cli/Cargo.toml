@@ -14,7 +14,6 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 dialoguer.workspace = true
@@ -32,6 +31,7 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
+time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

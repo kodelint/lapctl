@@ -33,7 +33,6 @@ return_self_not_must_use = "allow"
 [workspace.dependencies]
 anyhow = "1.0"
 assert_cmd = "2.2"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.6"
 dialoguer = "0.12"
@@ -61,6 +60,7 @@ strsim = "0.11"
 tar = "0.4"
 tempfile = "3.27"
 thiserror = "2.0"
+time = { version = "0.3", features = ["formatting"] }
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

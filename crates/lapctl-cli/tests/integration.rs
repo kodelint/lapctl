@@ -55,6 +55,14 @@ fn make_stateful_fake_runner(home: &Path) -> Arc<FakeCommandRunner> {
         &["python", "list"],
         CommandOutput::ok("cpython-3.13.1-macos-aarch64\n"),
     );
+    runner.on_prefix(
+        "df",
+        &["-Pk"],
+        CommandOutput::ok(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 500000000 100000000 104857600 20% /\n",
+        ),
+    );
+    runner.on_prefix("curl", &["-fsSI"], CommandOutput::ok("HTTP/2 200\n"));
 
     register_brew_stub(&runner);
     register_cargo_stub(&runner, home);
@@ -622,6 +630,20 @@ fn ux_rules_non_tty_apply_only_skip_doctor_unmanaged_prune_init() {
             .fs
             .exists(&deps.fs.expand_tilde("~/.config/starship.toml"))
     );
+
+    // `status --unmanaged` lists packages installed outside config.
+    deps.fs
+        .write(
+            &deps.fs.expand_tilde("~/.cargo/.crates2.json"),
+            br#"{"installs":{"hand-installed 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
+        )
+        .unwrap();
+    let (code, unm_out, _) = run_cmd(
+        &["--repo", repo.to_str().unwrap(), "status", "--unmanaged"],
+        &deps,
+    );
+    assert_eq!(code, EXIT_CHANGES_OR_DRIFT);
+    assert!(unm_out.contains("pkg:cargo:hand-installed"));
 }
 
 fn normalize_duration(text: &str) -> String {

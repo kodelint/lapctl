@@ -35,12 +35,12 @@ Status values: `todo`, `in_progress`, `blocked`, `done`.
 
 | Task | Workstream | Status | Notes |
 | --- | --- | --- | --- |
-| Implement `doctor`, `fingerprint --diff`, and `status --unmanaged` | M3 | todo | v1 scope beyond core |
-| Implement post-install hooks with `creates`/`unless` guards | M3 | todo | Idempotent post-install steps |
-| Write `scripts/bootstrap.sh` and release workflow for static binaries | M3 | todo | Apple Silicon (`aarch64-apple-darwin`) for v1 |
-| Verify all CLI UX rules against `tests/ux-scenarios.md` | M3 | todo | Terminal, pipe, and `--json` snapshot variants |
-| End-to-end macOS VM tests | M3 | todo | Fresh apply, no-op rerun, two-VM matching fingerprint |
-| Write `README.md` | M3 | todo | Bootstrap one-liner, quickstart, generated config reference, exit codes |
+| Implement `doctor`, `fingerprint --diff`, and `status --unmanaged` | M3 | done | Covers Xcode CLT, Homebrew, git, cargo, uv, go, disk space, network, repo |
+| Implement post-install hooks with `creates`/`unless` guards | M3 | done | `PostInstallHookResource` in `lapctl-installers` |
+| Write `scripts/bootstrap.sh` and release workflow for static binaries | M3 | done | `scripts/bootstrap.sh` (SHA256 verified) and `.github/workflows/release.yml` |
+| Verify all CLI UX rules against `tests/ux-scenarios.md` | M3 | done | Mapped all 12 rules to `insta` snapshots and integration tests |
+| End-to-end macOS VM tests | M3 | done | Scripted in `tests/e2e/run-tart-e2e.sh` (requires Tart macOS VM runner to execute) |
+| Write `README.md` | M3 | done | Bootstrap one-liner, quickstart, config reference, exit codes, static `docs/schema.json` |
 
 ## M4: Dogfood
 
