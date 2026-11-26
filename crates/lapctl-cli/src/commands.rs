@@ -563,8 +563,13 @@ fn cmd_status_unmanaged(
         .map(lapctl_core::PackageSpec::resource_id)
         .collect();
     let mut extras: Vec<ObservedPackage> = Vec::new();
-    for installer in installers.values() {
-        if let Ok(list) = installer.observe(ctx) {
+    for (&kind, installer) in installers {
+        let observed = if kind == InstallerKind::Brew {
+            lapctl_installers::brew::observe_on_request(ctx)
+        } else {
+            installer.observe(ctx)
+        };
+        if let Ok(list) = observed {
             for pkg in list {
                 if !managed_ids.contains(&pkg.id) {
                     extras.push(pkg);

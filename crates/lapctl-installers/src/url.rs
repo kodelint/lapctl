@@ -125,18 +125,35 @@ impl HttpFetcher for FakeHttpFetcher {
 /// Direct URL and GitHub release installer.
 pub struct UrlInstaller {
     fetcher: Arc<dyn HttpFetcher>,
+    applications_dir: PathBuf,
 }
 
 impl std::fmt::Debug for UrlInstaller {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UrlInstaller").finish_non_exhaustive()
+        f.debug_struct("UrlInstaller")
+            .field("applications_dir", &self.applications_dir)
+            .finish_non_exhaustive()
     }
 }
 
 impl UrlInstaller {
     /// Create a [`UrlInstaller`] backed by the provided [`HttpFetcher`].
     pub fn new(fetcher: Arc<dyn HttpFetcher>) -> Self {
-        Self { fetcher }
+        Self {
+            fetcher,
+            applications_dir: PathBuf::from("/Applications"),
+        }
+    }
+
+    /// Create a [`UrlInstaller`] with a custom macOS Applications directory (used in tests).
+    pub fn with_applications_dir(
+        fetcher: Arc<dyn HttpFetcher>,
+        applications_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            fetcher,
+            applications_dir: applications_dir.into(),
+        }
     }
 }
 
@@ -346,12 +363,173 @@ fn verify_sha256(id: &str, bytes: &[u8], expected: &str) -> CoreResult<()> {
 fn strip_quarantine(ctx: &Ctx, dest: &Path) {
     if ctx.platform.is_macos() {
         let cmd = CommandSpec::new("xattr").args([
-            "-d",
+            "-dr",
             "com.apple.quarantine",
             &dest.display().to_string(),
         ]);
         let _ = ctx.runner.run(&cmd);
     }
+}
+
+/// Inspect a `.zip` archive in memory and return the `.app` bundle name if it packages a macOS app.
+pub fn detect_app_bundle_in_zip(
+    archive_bytes: &[u8],
+    bin_name: &str,
+) -> CoreResult<Option<String>> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive_bytes))
+        .map_err(|e| CoreError::Archive(format!("failed to open zip archive: {e}")))?;
+
+    let target_app_lower =
+        format!("{}.app", bin_name.trim_end_matches(".app")).to_ascii_lowercase();
+    let mut found_apps: Vec<String> = Vec::new();
+
+    for i in 0..zip.len() {
+        let file = zip
+            .by_index(i)
+            .map_err(|e| CoreError::Archive(format!("failed reading zip index {i}: {e}")))?;
+        let entry_name = file
+            .name()
+            .map_err(|e| CoreError::Archive(format!("invalid zip entry name: {e}")))?;
+        let first_component = entry_name.split('/').next().unwrap_or("");
+        if Path::new(first_component)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            if first_component.to_ascii_lowercase() == target_app_lower {
+                return Ok(Some(first_component.to_string()));
+            }
+            if !found_apps.iter().any(|a| a == first_component) {
+                found_apps.push(first_component.to_string());
+            }
+        }
+    }
+
+    if found_apps.len() == 1 {
+        Ok(found_apps.into_iter().next())
+    } else {
+        Ok(None)
+    }
+}
+
+/// Atomically install or upgrade a macOS `.app` bundle into `<apps_dir>/<app_name>`.
+///
+/// Moves any existing bundle aside before copying with `ditto` so upgrades never nest
+/// `<App>.app/<App>.app` and a failed copy restores the previous version cleanly.
+fn replace_app_bundle(
+    ctx: &Ctx,
+    apps_dir: &Path,
+    staged_app: &Path,
+    app_name: &str,
+) -> CoreResult<PathBuf> {
+    let app_dest = apps_dir.join(app_name);
+    let backup_dest = apps_dir.join(format!(".{app_name}.lapctl-old"));
+    let had_existing = ctx.fs.exists(&app_dest);
+
+    if had_existing {
+        if ctx.fs.exists(&backup_dest) {
+            let _ = ctx.fs.remove_dir_all(&backup_dest);
+        }
+        ctx.fs.rename(&app_dest, &backup_dest)?;
+    }
+
+    let copy_cmd = CommandSpec::new("ditto").args([
+        &staged_app.display().to_string(),
+        &app_dest.display().to_string(),
+    ]);
+    let copy_res = ctx.runner.run(&copy_cmd);
+
+    match copy_res {
+        Ok(out) if out.success() => {
+            if had_existing {
+                let _ = ctx.fs.remove_dir_all(&backup_dest);
+            }
+            strip_quarantine(ctx, &app_dest);
+            Ok(app_dest)
+        }
+        Ok(out) => {
+            if had_existing {
+                let _ = ctx.fs.rename(&backup_dest, &app_dest);
+            }
+            Err(CoreError::CommandFailed {
+                program: copy_cmd.program,
+                code: out.status_code,
+                stderr: out.stderr_str(),
+            })
+        }
+        Err(err) => {
+            if had_existing {
+                let _ = ctx.fs.rename(&backup_dest, &app_dest);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn find_app_in_dir(ctx: &Ctx, dir: &Path, preferred_name: &str) -> String {
+    let preferred = if Path::new(preferred_name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        preferred_name.to_string()
+    } else {
+        format!("{preferred_name}.app")
+    };
+
+    if let Ok(entries) = ctx.fs.read_dir(dir) {
+        let mut apps = Vec::new();
+        for entry in entries {
+            if let Some(name) = entry.file_name().and_then(|s| s.to_str())
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            {
+                if name.eq_ignore_ascii_case(&preferred) {
+                    return name.to_string();
+                }
+                apps.push(name.to_string());
+            }
+        }
+        if apps.len() == 1 {
+            return apps.remove(0);
+        }
+    }
+    preferred
+}
+
+fn install_app_from_zip(
+    ctx: &Ctx,
+    apps_dir: &Path,
+    pkg: &LockedPackage,
+    app_name: &str,
+    cached_path: &Path,
+    expected_sha: &str,
+) -> CoreResult<(PathBuf, String)> {
+    let stage = ctx.cache_dir.join(format!("zip-stage-{}", pkg.name));
+    if ctx.fs.exists(&stage) {
+        let _ = ctx.fs.remove_dir_all(&stage);
+    }
+    ctx.fs.create_dir_all(&stage)?;
+
+    let extract_cmd = CommandSpec::new("ditto").args([
+        "-xk",
+        &cached_path.display().to_string(),
+        &stage.display().to_string(),
+    ]);
+    let extract_out = ctx.runner.run(&extract_cmd)?;
+    if !extract_out.success() {
+        let _ = ctx.fs.remove_dir_all(&stage);
+        return Err(CoreError::CommandFailed {
+            program: extract_cmd.program,
+            code: extract_out.status_code,
+            stderr: extract_out.stderr_str(),
+        });
+    }
+
+    let resolved_name = find_app_in_dir(ctx, &stage, app_name);
+    let result = replace_app_bundle(ctx, apps_dir, &stage.join(&resolved_name), &resolved_name);
+    let _ = ctx.fs.remove_dir_all(&stage);
+    let app_dest = result?;
+    Ok((app_dest, expected_sha.to_string()))
 }
 
 /// Write a sidecar metadata file beside `~/.cache/lapctl/downloads` or inside `~/.local/state/lapctl/url-receipts`
@@ -372,6 +550,7 @@ struct UrlReceipt {
 
 fn install_dmg(
     ctx: &Ctx,
+    apps_dir: &Path,
     pkg: &LockedPackage,
     bin_name: &str,
     cached_path: &Path,
@@ -396,27 +575,13 @@ fn install_dmg(
         });
     }
 
-    let app_name = format!("{bin_name}.app");
-    let app_dest = PathBuf::from("/Applications").join(&app_name);
-    let cp = CommandSpec::new("cp").args([
-        "-R",
-        &mount.join(&app_name).display().to_string(),
-        &app_dest.display().to_string(),
-    ]);
-    let cp_res = ctx.runner.run(&cp);
+    let app_name = find_app_in_dir(ctx, &mount, bin_name);
+    let install_res = replace_app_bundle(ctx, apps_dir, &mount.join(&app_name), &app_name);
     let detach =
         CommandSpec::new("hdiutil").args(["detach", "-quiet", &mount.display().to_string()]);
     let _ = ctx.runner.run(&detach);
 
-    let cp_out = cp_res?;
-    if !cp_out.success() {
-        return Err(CoreError::CommandFailed {
-            program: cp.program,
-            code: cp_out.status_code,
-            stderr: cp_out.stderr_str(),
-        });
-    }
-    strip_quarantine(ctx, &app_dest);
+    let app_dest = install_res?;
     Ok((app_dest, expected_sha.to_string()))
 }
 
@@ -635,10 +800,7 @@ impl Installer for UrlInstaller {
         let bin_name = pkg.bin.as_deref().unwrap_or(&pkg.name);
 
         let (dest_path, binary_sha256) = match format {
-            ArtifactFormat::RawBinary
-            | ArtifactFormat::TarGz
-            | ArtifactFormat::TarXz
-            | ArtifactFormat::Zip => {
+            ArtifactFormat::RawBinary | ArtifactFormat::TarGz | ArtifactFormat::TarXz => {
                 let binary = extract_binary_from_archive(format, &artifact_bytes, bin_name)?;
                 let dest = ctx.fs.expand_tilde(&format!("~/.local/bin/{bin_name}"));
                 ctx.fs.write(&dest, &binary)?;
@@ -646,7 +808,33 @@ impl Installer for UrlInstaller {
                 strip_quarantine(ctx, &dest);
                 (dest, sha256_bytes(&binary))
             }
-            ArtifactFormat::Dmg => install_dmg(ctx, pkg, bin_name, &cached_path, expected_sha)?,
+            ArtifactFormat::Zip => {
+                if let Some(app_name) = detect_app_bundle_in_zip(&artifact_bytes, bin_name)? {
+                    install_app_from_zip(
+                        ctx,
+                        &self.applications_dir,
+                        pkg,
+                        &app_name,
+                        &cached_path,
+                        expected_sha,
+                    )?
+                } else {
+                    let binary = extract_binary_from_archive(format, &artifact_bytes, bin_name)?;
+                    let dest = ctx.fs.expand_tilde(&format!("~/.local/bin/{bin_name}"));
+                    ctx.fs.write(&dest, &binary)?;
+                    ctx.fs.set_permissions(&dest, 0o755)?;
+                    strip_quarantine(ctx, &dest);
+                    (dest, sha256_bytes(&binary))
+                }
+            }
+            ArtifactFormat::Dmg => install_dmg(
+                ctx,
+                &self.applications_dir,
+                pkg,
+                bin_name,
+                &cached_path,
+                expected_sha,
+            )?,
             ArtifactFormat::Pkg => install_pkg(ctx, &cached_path, expected_sha)?,
         };
 
@@ -744,7 +932,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let runner = Arc::new(FakeCommandRunner::new());
-        runner.on_prefix("xattr", &["-d"], CommandOutput::ok(""));
+        runner.on_prefix("xattr", &["-dr"], CommandOutput::ok(""));
         let fs = Arc::new(LocalFs::new(tmp.path()));
         let mut ctx = Ctx::new(tmp.path(), Arc::clone(&runner) as _, Arc::clone(&fs) as _);
         ctx.platform = platform;
@@ -800,5 +988,141 @@ mod tests {
         let err = installer.install(&locked, &ctx).unwrap_err();
         assert!(matches!(err, CoreError::ChecksumMismatch { .. }));
         assert!(!fs.exists(&fs.expand_tilde("~/.local/bin/tool")));
+    }
+
+    fn make_app_zip(app_name: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file(format!("{app_name}/Contents/Info.plist"), opts)
+                .unwrap();
+            writer.write_all(b"<plist/>").unwrap();
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn detects_and_installs_app_bundle_from_zip_via_ditto() {
+        let zip_bytes = make_app_zip("Herdr.app");
+        let zip_sha = sha256_bytes(&zip_bytes);
+        assert_eq!(
+            detect_app_bundle_in_zip(&zip_bytes, "Herdr").unwrap(),
+            Some("Herdr.app".to_string())
+        );
+
+        let fetcher = Arc::new(FakeHttpFetcher::new());
+        fetcher.register("https://example.test/Herdr-0.1.12.zip", zip_bytes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let apps_dir = tmp.path().join("Applications");
+        let fs = Arc::new(LocalFs::new(tmp.path()));
+        // Simulate an existing older Herdr.app bundle to test safe atomic upgrade swap.
+        fs.write(&apps_dir.join("Herdr.app/Contents/Info.plist"), b"old")
+            .unwrap();
+
+        let runner = Arc::new(FakeCommandRunner::new());
+        runner.on_prefix("ditto", &[], CommandOutput::ok(""));
+        runner.on_prefix("xattr", &["-dr"], CommandOutput::ok(""));
+
+        let mut ctx = Ctx::new(tmp.path(), Arc::clone(&runner) as _, Arc::clone(&fs) as _);
+        ctx.platform = Platform::new(Platform::AARCH64_APPLE_DARWIN);
+
+        let locked = LockedPackage {
+            id: ResourceId::pkg(InstallerKind::Url, "herdr"),
+            name: "herdr".into(),
+            installer: InstallerKind::Url,
+            version: "0.1.12".into(),
+            platform: Platform::AARCH64_APPLE_DARWIN.into(),
+            url: Some("https://example.test/Herdr-0.1.12.zip".into()),
+            sha256: Some(zip_sha),
+            cask: false,
+            tap: None,
+            features: vec![],
+            git: None,
+            module: None,
+            python: None,
+            bin: Some("Herdr".into()),
+            needs_sudo: false,
+        };
+
+        let installer = UrlInstaller::with_applications_dir(fetcher, &apps_dir);
+        installer.install(&locked, &ctx).unwrap();
+
+        let expected_dest = apps_dir.join("Herdr.app").display().to_string();
+        let cmds = runner.recorded();
+        assert!(
+            cmds.iter()
+                .any(|c| c.program == "ditto" && c.args[0] == "-xk")
+        );
+        assert!(cmds.iter().any(|c| {
+            c.program == "ditto"
+                && c.args.last().map(String::as_str) == Some(expected_dest.as_str())
+        }));
+        assert!(
+            cmds.iter()
+                .any(|c| c.program == "xattr" && c.args[0] == "-dr")
+        );
+        assert!(!fs.exists(&apps_dir.join(".Herdr.app.lapctl-old")));
+    }
+
+    #[test]
+    fn install_dmg_uses_ditto_and_detaches() {
+        let dmg_bytes = b"fake-dmg-payload".to_vec();
+        let dmg_sha = sha256_bytes(&dmg_bytes);
+
+        let fetcher = Arc::new(FakeHttpFetcher::new());
+        fetcher.register("https://example.test/TestApp.dmg", dmg_bytes);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let apps_dir = tmp.path().join("Applications");
+        let runner = Arc::new(FakeCommandRunner::new());
+        runner.on_prefix("hdiutil", &["attach"], CommandOutput::ok(""));
+        runner.on_prefix("hdiutil", &["detach"], CommandOutput::ok(""));
+        runner.on_prefix("ditto", &[], CommandOutput::ok(""));
+        runner.on_prefix("xattr", &["-dr"], CommandOutput::ok(""));
+
+        let fs = Arc::new(LocalFs::new(tmp.path()));
+        let mut ctx = Ctx::new(tmp.path(), Arc::clone(&runner) as _, fs);
+        ctx.platform = Platform::new(Platform::AARCH64_APPLE_DARWIN);
+
+        let locked = LockedPackage {
+            id: ResourceId::pkg(InstallerKind::Url, "testapp"),
+            name: "testapp".into(),
+            installer: InstallerKind::Url,
+            version: "1.0.0".into(),
+            platform: Platform::AARCH64_APPLE_DARWIN.into(),
+            url: Some("https://example.test/TestApp.dmg".into()),
+            sha256: Some(dmg_sha),
+            cask: false,
+            tap: None,
+            features: vec![],
+            git: None,
+            module: None,
+            python: None,
+            bin: Some("TestApp".into()),
+            needs_sudo: false,
+        };
+
+        let installer = UrlInstaller::with_applications_dir(fetcher, &apps_dir);
+        installer.install(&locked, &ctx).unwrap();
+
+        let cmds = runner.recorded();
+        assert!(
+            cmds.iter()
+                .any(|c| c.program == "hdiutil" && c.args[0] == "attach")
+        );
+        assert!(cmds.iter().any(|c| c.program == "ditto"));
+        assert!(
+            cmds.iter()
+                .any(|c| c.program == "hdiutil" && c.args[0] == "detach")
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.program == "xattr" && c.args[0] == "-dr")
+        );
     }
 }

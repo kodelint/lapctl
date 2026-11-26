@@ -70,6 +70,8 @@ struct BrewFormulaVersions {
 #[derive(Debug, Deserialize)]
 struct BrewFormulaInstalled {
     version: String,
+    #[serde(default)]
+    installed_on_request: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,11 +85,27 @@ struct BrewCask {
 
 /// Parse `brew info --json=v2 --installed` output into [`ObservedPackage`] entries.
 pub fn parse_brew_info_json(raw: &str) -> CoreResult<Vec<ObservedPackage>> {
+    parse_brew_info_json_filtered(raw, false)
+}
+
+/// Parse `brew info --json=v2 --installed` output, optionally keeping only user-requested formulae.
+///
+/// Casks are always included because Homebrew does not install casks as transitive dependencies.
+pub fn parse_brew_info_json_filtered(
+    raw: &str,
+    only_on_request: bool,
+) -> CoreResult<Vec<ObservedPackage>> {
     let parsed: BrewInfoV2 = serde_json::from_str(raw)
         .map_err(|e| CoreError::Other(format!("failed to parse brew json output: {e}")))?;
 
     let mut out = Vec::new();
     for f in parsed.formulae {
+        if only_on_request
+            && !f.installed.is_empty()
+            && !f.installed.iter().any(|i| i.installed_on_request)
+        {
+            continue;
+        }
         let ver = f
             .installed
             .first()
@@ -119,6 +137,23 @@ pub fn parse_brew_info_json(raw: &str) -> CoreResult<Vec<ObservedPackage>> {
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
+}
+
+/// Observe only user-requested Homebrew formulae and casks (filters out transitive dependencies).
+pub fn observe_on_request(ctx: &Ctx) -> CoreResult<Vec<ObservedPackage>> {
+    if ctx.runner.which("brew").is_none() {
+        return Ok(Vec::new());
+    }
+    let cmd = brew_cmd(&["info", "--json=v2", "--installed"]);
+    let out = ctx.runner.run(&cmd)?;
+    if !out.success() {
+        return Err(CoreError::CommandFailed {
+            program: cmd.program,
+            code: out.status_code,
+            stderr: out.stderr_str(),
+        });
+    }
+    parse_brew_info_json_filtered(&out.stdout_str(), true)
 }
 
 /// Build a `brew` command with `HOMEBREW_NO_AUTO_UPDATE=1` set.
@@ -320,5 +355,21 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn observe_on_request_filters_transitive_dependencies() {
+        let raw = r#"{
+            "formulae": [
+                {"name": "jq", "installed": [{"version": "1.8.1", "installed_on_request": true}]},
+                {"name": "oniguruma", "installed": [{"version": "6.9.10", "installed_on_request": false}]}
+            ],
+            "casks": [
+                {"token": "warp", "installed": "0.2026.11"}
+            ]
+        }"#;
+        let filtered = parse_brew_info_json_filtered(raw, true).unwrap();
+        let names: Vec<&str> = filtered.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["jq", "warp"]);
     }
 }
