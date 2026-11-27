@@ -257,19 +257,38 @@ impl Installer for BrewInstaller {
         }
 
         let cmd = if pkg.cask {
-            brew_cmd(&["install", "--cask", &pkg.name])
+            if ctx.force {
+                brew_cmd(&["install", "--cask", "--force", &pkg.name])
+            } else {
+                brew_cmd(&["install", "--cask", &pkg.name])
+            }
         } else {
             brew_cmd(&["install", &pkg.name])
         };
         let out = ctx.runner.run(&cmd)?;
-        if !out.success() {
-            return Err(CoreError::CommandFailed {
-                program: cmd.program,
-                code: out.status_code,
-                stderr: out.stderr_str(),
-            });
+        if out.success() {
+            return Ok(());
         }
-        Ok(())
+
+        let stderr = out.stderr_str();
+        // When a cask app already exists in /Applications outside Homebrew, safely try `--adopt` first.
+        if pkg.cask && !ctx.force && stderr.contains("already an App at") {
+            let adopt_cmd = brew_cmd(&["install", "--cask", "--adopt", &pkg.name]);
+            let adopt_out = ctx.runner.run(&adopt_cmd)?;
+            if adopt_out.success() {
+                return Ok(());
+            }
+            return Err(CoreError::Other(format!(
+                "cask `{}` already exists in /Applications outside Homebrew and differs from the cask version; run `lapctl apply --only {} --force` to let Homebrew replace it, or remove it from config",
+                pkg.name, pkg.id
+            )));
+        }
+
+        Err(CoreError::CommandFailed {
+            program: cmd.program,
+            code: out.status_code,
+            stderr,
+        })
     }
 
     fn uninstall(&self, pkg: &ObservedPackage, ctx: &Ctx) -> CoreResult<()> {
@@ -371,5 +390,70 @@ mod tests {
         let filtered = parse_brew_info_json_filtered(raw, true).unwrap();
         let names: Vec<&str> = filtered.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["jq", "warp"]);
+    }
+
+    #[test]
+    fn cask_already_in_applications_retries_adopt_and_suggests_force() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner =
+            Arc::new(FakeCommandRunner::new().with_binary("brew", "/opt/homebrew/bin/brew"));
+        runner.on_exact(
+            "brew",
+            &["install", "--cask", "warp"],
+            CommandOutput::err(
+                1,
+                "Error: warp: It seems there is already an App at '/Applications/Warp.app'.",
+            ),
+        );
+        runner.on_exact(
+            "brew",
+            &["install", "--cask", "--adopt", "warp"],
+            CommandOutput::ok(""),
+        );
+
+        let pkg = LockedPackage {
+            id: ResourceId::pkg(InstallerKind::Brew, "warp"),
+            name: "warp".into(),
+            installer: InstallerKind::Brew,
+            version: "0.2026.11".into(),
+            platform: Platform::AARCH64_APPLE_DARWIN.into(),
+            url: None,
+            sha256: None,
+            cask: true,
+            tap: None,
+            features: vec![],
+            git: None,
+            module: None,
+            python: None,
+            bin: None,
+            needs_sudo: false,
+        };
+
+        let ctx = Ctx::new(
+            tmp.path(),
+            Arc::clone(&runner) as _,
+            Arc::new(LocalFs::new(tmp.path())),
+        );
+        let installer = BrewInstaller::with_runner(Arc::clone(&runner) as _);
+        installer.install(&pkg, &ctx).unwrap();
+
+        // When --adopt also fails (different version), return actionable --force hint.
+        runner.on_exact(
+            "brew",
+            &["install", "--cask", "--adopt", "warp"],
+            CommandOutput::err(1, "Error: artifact differs"),
+        );
+        let err = installer.install(&pkg, &ctx).unwrap_err().to_string();
+        assert!(err.contains("lapctl apply --only pkg:brew:warp --force"));
+
+        // With ctx.force = true, passes --force directly.
+        runner.on_exact(
+            "brew",
+            &["install", "--cask", "--force", "warp"],
+            CommandOutput::ok(""),
+        );
+        let mut force_ctx = ctx;
+        force_ctx.force = true;
+        installer.install(&pkg, &force_ctx).unwrap();
     }
 }
