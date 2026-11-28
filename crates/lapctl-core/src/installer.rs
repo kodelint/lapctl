@@ -86,6 +86,8 @@ pub struct PackageSpec {
     pub features: Vec<String>,
     /// Optional Git repository URL for Cargo packages.
     pub git: Option<String>,
+    /// Optional Git branch for Cargo packages installed from `git`.
+    pub branch: Option<String>,
     /// Go module path for `go install`.
     pub module: Option<String>,
     /// Python version pin for `uv tool install`.
@@ -140,6 +142,9 @@ pub struct LockedPackage {
     /// Optional Git repository URL for Cargo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<String>,
+    /// Optional Git branch for Cargo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Go module path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<String>,

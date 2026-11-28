@@ -60,6 +60,9 @@ pub fn build_install_command(pkg: &LockedPackage) -> CommandSpec {
     let mut cmd = CommandSpec::new("cargo").arg("install").arg(&pkg.name);
     if let Some(git) = &pkg.git {
         cmd = cmd.arg("--git").arg(git);
+        if let Some(branch) = &pkg.branch {
+            cmd = cmd.arg("--branch").arg(branch);
+        }
     } else {
         cmd = cmd.arg("--version").arg(&pkg.version);
     }
@@ -112,6 +115,7 @@ impl Installer for CargoInstaller {
             tap: None,
             features: spec.features.clone(),
             git: spec.git.clone(),
+            branch: spec.branch.clone(),
             module: None,
             python: None,
             bin: spec.bin.clone(),
@@ -202,6 +206,7 @@ mod tests {
             tap: None,
             features: vec!["pcre2".into()],
             git: None,
+            branch: None,
             module: None,
             python: None,
             bin: None,
@@ -221,6 +226,41 @@ mod tests {
                 "--locked",
                 "--features",
                 "pcre2"
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_git_branch_install_command() {
+        let pkg = LockedPackage {
+            id: ResourceId::pkg(InstallerKind::Cargo, "starship"),
+            name: "starship".into(),
+            installer: InstallerKind::Cargo,
+            version: "1.27.0".into(),
+            platform: Platform::AARCH64_APPLE_DARWIN.into(),
+            url: None,
+            sha256: None,
+            cask: false,
+            tap: None,
+            features: vec![],
+            git: Some("https://github.com/kodelint/starship".into()),
+            branch: Some("enable_git_user".into()),
+            module: None,
+            python: None,
+            bin: None,
+            needs_sudo: false,
+        };
+        let cmd = build_install_command(&pkg);
+        assert_eq!(
+            cmd.args,
+            vec![
+                "install",
+                "starship",
+                "--git",
+                "https://github.com/kodelint/starship",
+                "--branch",
+                "enable_git_user",
+                "--locked",
             ]
         );
     }

@@ -186,6 +186,9 @@ impl Resource for PackageResource {
         }
 
         // Compare versions for brew, cargo, uv, go.
+        if self.locked.git.is_some() && self.locked.version == "git" {
+            return Ok(None);
+        }
         let obs_ver = observed.version.as_deref().unwrap_or("");
         if !obs_ver.is_empty() && obs_ver != self.locked.version {
             if self.locked.installer == InstallerKind::Brew {

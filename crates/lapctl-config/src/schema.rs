@@ -193,6 +193,9 @@ pub struct PackageConfig {
     /// Optional Git URL for Cargo packages.
     #[serde(default)]
     pub git: Option<String>,
+    /// Optional Git branch for Cargo packages.
+    #[serde(default)]
+    pub branch: Option<String>,
     /// Go module path for `go install`.
     #[serde(default)]
     pub module: Option<String>,
@@ -227,6 +230,7 @@ impl PackageConfig {
             tap: self.tap.clone(),
             features: self.features.clone(),
             git: self.git.clone(),
+            branch: self.branch.clone(),
             module: self.module.clone(),
             python: self
                 .python
@@ -354,6 +358,9 @@ pub struct AppInstallConfig {
     /// Optional Git URL for Cargo.
     #[serde(default)]
     pub git: Option<String>,
+    /// Optional Git branch for Cargo.
+    #[serde(default)]
+    pub branch: Option<String>,
     /// Optional Go module path.
     #[serde(default)]
     pub module: Option<String>,
@@ -388,6 +395,7 @@ impl AppInstallConfig {
             tap: self.tap.clone(),
             features: self.features.clone(),
             git: self.git.clone(),
+            branch: self.branch.clone(),
             module: self.module.clone(),
             python: self.python.clone(),
             url: self.url.clone(),

@@ -142,12 +142,13 @@ pub fn missing_or_stale_packages(
     let mut missing = Vec::new();
     for spec in &config.packages {
         let id = spec.resource_id();
-        let ok =
-            lock.find_package(&id, platform)
-                .is_some_and(|locked| match spec.version.as_deref() {
-                    Some("latest") | None => true,
-                    Some(pinned) => locked.version == pinned,
-                });
+        let ok = lock.find_package(&id, platform).is_some_and(|locked| {
+            let version_ok = match spec.version.as_deref() {
+                Some("latest") | None => true,
+                Some(pinned) => locked.version == pinned,
+            };
+            version_ok && locked.git == spec.git && locked.branch == spec.branch
+        });
         if !ok {
             missing.push(id);
         }
@@ -216,10 +217,11 @@ pub fn resolve_lockfile(
                 if force_refresh {
                     return false;
                 }
-                match spec.version.as_deref() {
+                let version_ok = match spec.version.as_deref() {
                     Some("latest") | None => true,
                     Some(pinned) => locked.version == pinned,
-                }
+                };
+                version_ok && locked.git == spec.git && locked.branch == spec.branch
             });
 
         if let Some(locked) = reusable {
@@ -285,6 +287,7 @@ mod tests {
                 tap: spec.tap.clone(),
                 features: spec.features.clone(),
                 git: spec.git.clone(),
+                branch: spec.branch.clone(),
                 module: spec.module.clone(),
                 python: spec.python.clone(),
                 bin: spec.bin.clone(),
@@ -341,6 +344,7 @@ packages:
             tap: None,
             features: vec![],
             git: None,
+            branch: None,
             module: None,
             python: None,
             bin: None,
