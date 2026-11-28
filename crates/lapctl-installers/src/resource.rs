@@ -156,7 +156,18 @@ impl Resource for PackageResource {
         }
 
         // URL packages compare artifact SHA256 first (strongest guarantee).
+        // For pre-existing macOS `.app` bundles without a receipt yet, accept a matching Info.plist version.
         if self.locked.installer == InstallerKind::Url {
+            let is_matching_existing_app = observed.content_hash.is_none()
+                && observed.version.as_deref() == Some(self.locked.version.as_str())
+                && observed.details.get("path").is_some_and(|p| {
+                    std::path::Path::new(p)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                });
+            if is_matching_existing_app {
+                return Ok(None);
+            }
             if self.locked.sha256.is_some() && observed.content_hash != self.locked.sha256 {
                 let from = observed.version.as_deref().unwrap_or("unknown");
                 return Ok(Some(PlannedAction {

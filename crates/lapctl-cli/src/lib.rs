@@ -74,7 +74,7 @@ pub enum Commands {
         shells: Option<Vec<CliShell>>,
     },
 
-    /// Resolve package specs into `lapctl.lock` (only command that resolves versions online).
+    /// Resolve package specs into `lapctl.lock` (optional for day-to-day use; mainly for upgrades and troubleshooting).
     #[command(
         after_help = "Examples:\n  lapctl lock\n  lapctl lock --upgrade\n  lapctl lock --upgrade pkg:url:starship"
     )]
@@ -84,17 +84,20 @@ pub enum Commands {
         upgrade: Option<String>,
     },
 
-    /// Compare desired config and lockfile against the live machine and show pending actions.
+    /// Compare desired config against the live machine and show pending actions.
     #[command(
-        after_help = "Examples:\n  lapctl plan\n  lapctl plan --only pkg:url:starship\n  lapctl plan --full --strict"
+        after_help = "Examples:\n  lapctl plan\n  lapctl plan --only dotfiles,apps\n  lapctl plan --only 'pkg:brew:*'\n  lapctl plan --locked --strict"
     )]
     Plan {
-        /// Limit output to specific resource IDs.
-        #[arg(long = "only")]
+        /// Limit output to resource IDs, groups (`dotfiles,apps,packages,toolchains,secrets,hooks`), or globs (`'file:*'`).
+        #[arg(long = "only", value_delimiter = ',')]
         only: Vec<String>,
-        /// Exclude specific resource IDs.
-        #[arg(long = "skip")]
+        /// Exclude resource IDs, groups, or globs (`'pkg:brew:*'`).
+        #[arg(long = "skip", value_delimiter = ',')]
         skip: Vec<String>,
+        /// Fail if any package is missing from `lapctl.lock` instead of auto-resolving.
+        #[arg(long)]
+        locked: bool,
         /// Fail on Homebrew version drift instead of warning.
         #[arg(long)]
         strict: bool,
@@ -103,9 +106,9 @@ pub enum Commands {
         full: bool,
     },
 
-    /// Execute planned actions, create backups before overwriting files, and record state.
+    /// Preview the plan, ask for confirmation, update `lapctl.lock` if needed, and execute actions.
     #[command(
-        after_help = "Examples:\n  lapctl apply\n  lapctl apply --yes\n  lapctl apply --only file:~/.zshrc --force"
+        after_help = "Examples:\n  lapctl apply\n  lapctl apply --yes\n  lapctl apply --only dotfiles,apps\n  lapctl apply --only file:~/.zshrc --force"
     )]
     Apply {
         /// Skip confirmation prompts.
@@ -114,12 +117,15 @@ pub enum Commands {
         /// Overwrite locally edited files after backing them up.
         #[arg(long)]
         force: bool,
-        /// Limit execution to specific resource IDs.
-        #[arg(long = "only")]
+        /// Limit execution to resource IDs, groups (`dotfiles,apps,packages,toolchains,secrets,hooks`), or globs (`'file:*'`).
+        #[arg(long = "only", value_delimiter = ',')]
         only: Vec<String>,
-        /// Exclude specific resource IDs.
-        #[arg(long = "skip")]
+        /// Exclude resource IDs, groups, or globs (`'pkg:brew:*'`).
+        #[arg(long = "skip", value_delimiter = ',')]
         skip: Vec<String>,
+        /// Fail if any package is missing from `lapctl.lock` instead of auto-resolving.
+        #[arg(long)]
+        locked: bool,
         /// Fail on Homebrew version drift instead of warning.
         #[arg(long)]
         strict: bool,
@@ -452,17 +458,33 @@ pub fn execute(
         Commands::Plan {
             only,
             skip,
+            locked,
             strict,
             full,
-        } => commands::cmd_plan(cli, deps, only, skip, *strict, *full, &style, out, err_out),
+        } => commands::cmd_plan(
+            cli, deps, only, skip, *locked, *strict, *full, &style, out, err_out,
+        ),
         Commands::Apply {
             yes,
             force,
             only,
             skip,
+            locked,
             strict,
         } => commands::cmd_apply(
-            cli, deps, *yes, *force, only, skip, *strict, &style, out, err_out,
+            cli,
+            deps,
+            commands::ApplyOptions {
+                yes: *yes,
+                force: *force,
+                only,
+                skip,
+                locked: *locked,
+                strict: *strict,
+            },
+            style,
+            out,
+            err_out,
         ),
         Commands::Status {
             unmanaged,

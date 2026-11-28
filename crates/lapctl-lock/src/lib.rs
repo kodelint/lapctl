@@ -132,6 +132,30 @@ pub enum UpgradeMode {
     Only(ResourceId),
 }
 
+/// Return all package IDs in `config` that are missing from `lock` (or have a different pinned
+/// version) for `platform`.
+pub fn missing_or_stale_packages(
+    config: &LoadedConfig,
+    lock: &Lockfile,
+    platform: &Platform,
+) -> Vec<ResourceId> {
+    let mut missing = Vec::new();
+    for spec in &config.packages {
+        let id = spec.resource_id();
+        let ok =
+            lock.find_package(&id, platform)
+                .is_some_and(|locked| match spec.version.as_deref() {
+                    Some("latest") | None => true,
+                    Some(pinned) => locked.version == pinned,
+                });
+        if !ok {
+            missing.push(id);
+        }
+    }
+    missing.sort();
+    missing
+}
+
 /// Resolve a [`LoadedConfig`] into a [`Lockfile`] for `platform`.
 ///
 /// Entries for other platforms present in `existing` are preserved intact.
@@ -170,9 +194,11 @@ pub fn resolve_lockfile(
         });
     }
 
-    // Keep entries for other platforms; rebuild entries for current platform from config.
+    // Keep entries for other platforms; collect specs needing resolution grouped by installer.
     let current_triple = platform.triple().to_string();
     let mut active_ids = Vec::with_capacity(config.packages.len());
+    let mut pending_by_installer: BTreeMap<InstallerKind, Vec<&lapctl_core::PackageSpec>> =
+        BTreeMap::new();
 
     for spec in &config.packages {
         let id = spec.resource_id();
@@ -198,14 +224,22 @@ pub fn resolve_lockfile(
 
         if let Some(locked) = reusable {
             lock.upsert_package(locked.clone());
-            continue;
+        } else {
+            pending_by_installer
+                .entry(spec.installer)
+                .or_default()
+                .push(spec);
         }
+    }
 
-        let installer = installers.get(&spec.installer).ok_or_else(|| {
-            CoreError::Other(format!("no installer registered for `{}`", spec.installer))
-        })?;
-        let resolved = installer.resolve(spec, platform)?;
-        lock.upsert_package(resolved);
+    for (kind, specs) in pending_by_installer {
+        let installer = installers
+            .get(&kind)
+            .ok_or_else(|| CoreError::Other(format!("no installer registered for `{kind}`")))?;
+        let resolved_batch = installer.resolve_batch(&specs, platform)?;
+        for resolved in resolved_batch {
+            lock.upsert_package(resolved);
+        }
     }
 
     // Prune packages removed from config for the current platform only.

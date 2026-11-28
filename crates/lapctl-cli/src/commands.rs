@@ -12,12 +12,12 @@ use lapctl_config::{
     FileMode, LoadOptions, LoadedConfig, ShellKind, export_json_schema, load_config,
 };
 use lapctl_core::{
-    ActionKind, CommandSpec, Engine, Installer, InstallerKind, MachineFingerprint, ObservedPackage,
-    ResourceId, ResourceKind, ResourceResult, diff_fingerprints,
+    ActionKind, ApplyEvent, CommandSpec, Engine, Installer, InstallerKind, MachineFingerprint,
+    ObservedPackage, ResourceId, ResourceKind, ResourceResult, diff_fingerprints,
 };
 use lapctl_files::capture_path;
 use lapctl_installers::default_installers;
-use lapctl_lock::{Lockfile, UpgradeMode, resolve_lockfile};
+use lapctl_lock::{Lockfile, UpgradeMode, missing_or_stale_packages, resolve_lockfile};
 use lapctl_secrets::{
     SecretStore, build_deny_list, install_pre_commit_hook, parse_secrets_str, scan_repo,
     scan_staged_files, update_gitignore_for_secrets,
@@ -27,9 +27,10 @@ use secrecy::SecretString;
 use serde::Serialize;
 use time::OffsetDateTime;
 
-use crate::assemble::assemble_resources;
+use crate::assemble::{assemble_resources, filter_plan};
 use crate::output::{
-    DoctorCheck, RenderStyle, write_apply_report, write_doctor, write_fingerprint, write_plan,
+    DoctorCheck, RenderStyle, write_apply_report, write_apply_result_line, write_apply_summary,
+    write_doctor, write_fingerprint, write_plan,
 };
 use crate::{
     Cli, EXIT_CHANGES_OR_DRIFT, EXIT_ERROR, EXIT_OK, RuntimeDeps, SecretsCommands, build_ctx,
@@ -167,7 +168,10 @@ pub fn cmd_init(
             repo_dir.display(),
             profile
         )?;
-        writeln!(out, "Next: edit packages.yaml and run `lapctl lock`.")?;
+        writeln!(
+            out,
+            "Next: edit packages.yaml and run `lapctl plan` or `lapctl apply`."
+        )?;
     }
     Ok(EXIT_OK)
 }
@@ -179,6 +183,76 @@ fn write_if_missing(deps: &RuntimeDeps, path: &Path, content: &str) -> anyhow::R
     Ok(())
 }
 
+/// Warn on stderr when the same package name is declared under multiple installers.
+fn warn_duplicate_packages(cfg: &LoadedConfig, err_out: &mut dyn Write, as_json: bool) {
+    if as_json {
+        return;
+    }
+    for (name, kinds) in cfg.duplicate_package_names() {
+        let joined: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
+        let _ = writeln!(
+            err_out,
+            "warning: package `{name}` is declared under multiple installers ({}); consider removing the duplicate.",
+            joined.join(", ")
+        );
+    }
+}
+
+/// Load `lapctl.lock` and resolve missing or stale packages unless `locked_only` is set.
+fn prepare_lockfile(
+    cfg: &LoadedConfig,
+    lock_path: &Path,
+    deps: &RuntimeDeps,
+    installers: &BTreeMap<InstallerKind, Arc<dyn Installer>>,
+    locked_only: bool,
+    show_spinner: bool,
+) -> anyhow::Result<(Lockfile, Vec<ResourceId>)> {
+    let existing = Lockfile::load_optional(deps.fs.as_ref(), lock_path)?;
+    if cfg.packages.is_empty() {
+        return Ok((existing, Vec::new()));
+    }
+
+    let missing = missing_or_stale_packages(cfg, &existing, &deps.platform);
+    if missing.is_empty() {
+        return Ok((existing, Vec::new()));
+    }
+
+    if locked_only {
+        let list: Vec<String> = missing.iter().map(ToString::to_string).collect();
+        bail!(
+            "{} package(s) missing or stale in `lapctl.lock` on platform `{}`:\n  {}\nrun `lapctl lock` or omit `--locked`",
+            list.len(),
+            deps.platform.triple(),
+            list.join("\n  ")
+        );
+    }
+
+    let spinner = if show_spinner {
+        let pb = indicatif::ProgressBar::new_spinner();
+        pb.set_message(format!(
+            "Resolving {} package(s) for {}...",
+            missing.len(),
+            deps.platform.triple()
+        ));
+        pb.enable_steady_tick(std::time::Duration::from_millis(80));
+        Some(pb)
+    } else {
+        None
+    };
+
+    let resolved = resolve_lockfile(
+        cfg,
+        Some(&existing),
+        &deps.platform,
+        installers,
+        &UpgradeMode::KeepExisting,
+    );
+    if let Some(pb) = spinner {
+        pb.finish_and_clear();
+    }
+    Ok((resolved?, missing))
+}
+
 /// `lapctl lock`
 pub fn cmd_lock(
     cli: &Cli,
@@ -188,6 +262,7 @@ pub fn cmd_lock(
     err_out: &mut dyn Write,
 ) -> anyhow::Result<i32> {
     let cfg = load_repo_config(cli, deps)?;
+    warn_duplicate_packages(&cfg, err_out, cli.json);
     let repo_dir = resolve_repo_dir(cli, deps.fs.as_ref());
     let lock_path = repo_dir.join("lapctl.lock");
     let existing = if deps.fs.exists(&lock_path) {
@@ -255,23 +330,35 @@ pub fn cmd_plan(
     deps: &RuntimeDeps,
     only: &[String],
     skip: &[String],
+    locked: bool,
     strict: bool,
     full: bool,
     style: &RenderStyle,
     out: &mut dyn Write,
-    _err_out: &mut dyn Write,
+    err_out: &mut dyn Write,
 ) -> anyhow::Result<i32> {
     let cfg = load_repo_config(cli, deps)?;
+    warn_duplicate_packages(&cfg, err_out, cli.json);
     let ctx = build_ctx(cli, deps, true, strict, false);
     let lock_path = ctx.repo_dir.join("lapctl.lock");
-    let lock = Lockfile::load_optional(deps.fs.as_ref(), &lock_path)?;
     let state = StateFile::load(deps.fs.as_ref(), &ctx.state_file())?;
     let installers = build_installers(&cfg, deps);
+    let show_spinner = deps.stdout_is_tty && !cli.json;
+
+    let (lock, auto_resolved) =
+        prepare_lockfile(&cfg, &lock_path, deps, &installers, locked, show_spinner)?;
+    if !auto_resolved.is_empty() && !cli.json {
+        writeln!(
+            err_out,
+            "Note: resolved {} package(s) not yet in lapctl.lock (preview only; `lapctl apply` will update lapctl.lock).",
+            auto_resolved.len()
+        )?;
+    }
 
     let require_lock = !cfg.packages.is_empty();
     let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, require_lock)?;
 
-    let spinner = if deps.stdout_is_tty && !cli.json {
+    let spinner = if show_spinner {
         let pb = indicatif::ProgressBar::new_spinner();
         pb.set_message(format!("Observing {} resources...", resources.len()));
         pb.enable_steady_tick(std::time::Duration::from_millis(80));
@@ -284,7 +371,7 @@ pub fn cmd_plan(
     if let Some(pb) = spinner {
         pb.finish_and_clear();
     }
-    let plan = raw_plan.filter(only, skip);
+    let plan = filter_plan(&raw_plan, only, skip);
 
     write_plan(out, &plan, style, cli.json, full)?;
 
@@ -295,31 +382,54 @@ pub fn cmd_plan(
     }
 }
 
+/// Options for `lapctl apply`.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ApplyOptions<'a> {
+    /// Skip confirmation prompts.
+    pub yes: bool,
+    /// Overwrite locally edited files after backing them up.
+    pub force: bool,
+    /// Limit execution to matching resource IDs, groups, or globs.
+    pub only: &'a [String],
+    /// Exclude matching resource IDs, groups, or globs.
+    pub skip: &'a [String],
+    /// Require all packages to be locked in `lapctl.lock`.
+    pub locked: bool,
+    /// Fail on Homebrew version drift instead of warning.
+    pub strict: bool,
+}
+
 /// `lapctl apply`
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_apply(
     cli: &Cli,
     deps: &RuntimeDeps,
-    yes: bool,
-    force: bool,
-    only: &[String],
-    skip: &[String],
-    strict: bool,
-    style: &RenderStyle,
+    opts: ApplyOptions<'_>,
+    style: RenderStyle,
     out: &mut dyn Write,
     err_out: &mut dyn Write,
 ) -> anyhow::Result<i32> {
     let cfg = load_repo_config(cli, deps)?;
-    let ctx = build_ctx(cli, deps, false, strict, force);
+    warn_duplicate_packages(&cfg, err_out, cli.json);
+    let ctx = build_ctx(cli, deps, false, opts.strict, opts.force);
     let lock_path = ctx.repo_dir.join("lapctl.lock");
-    let lock = Lockfile::load_optional(deps.fs.as_ref(), &lock_path)?;
     let mut state = StateFile::load(deps.fs.as_ref(), &ctx.state_file())?;
     let installers = build_installers(&cfg, deps);
+    let show_spinner = deps.stdout_is_tty && !cli.json;
+
+    let (mut lock, auto_resolved) = prepare_lockfile(
+        &cfg,
+        &lock_path,
+        deps,
+        &installers,
+        opts.locked,
+        show_spinner,
+    )?;
 
     let require_lock = !cfg.packages.is_empty();
     let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, require_lock)?;
 
-    let spinner = if deps.stdout_is_tty && !cli.json {
+    let spinner = if show_spinner {
         let pb = indicatif::ProgressBar::new_spinner();
         pb.set_message(format!("Observing {} resources...", resources.len()));
         pb.enable_steady_tick(std::time::Duration::from_millis(80));
@@ -332,27 +442,39 @@ pub fn cmd_apply(
     if let Some(pb) = spinner {
         pb.finish_and_clear();
     }
-    let plan = raw_plan.filter(only, skip);
+    let plan = filter_plan(&raw_plan, opts.only, opts.skip);
 
     if !plan.has_executable_actions() {
-        if plan.is_empty() {
-            if cli.json {
-                write_apply_report(out, &lapctl_core::ApplyReport::default(), style, true)?;
-            } else {
-                writeln!(out, "Nothing to do. This laptop matches lapctl.lock.")?;
-            }
-            return Ok(EXIT_OK);
-        }
-        write_plan(out, &plan, style, cli.json, false)?;
-        return Ok(EXIT_OK);
+        return finish_noop_apply(
+            cli,
+            deps,
+            opts.yes,
+            &plan,
+            &mut lock,
+            &lock_path,
+            &auto_resolved,
+            style,
+            out,
+        );
     }
 
     if !cli.json {
-        write_plan(err_out, &plan, style, false, false)?;
+        write_plan(err_out, &plan, &style, false, false)?;
+        if !auto_resolved.is_empty() {
+            writeln!(
+                err_out,
+                "Note: applying will also update lapctl.lock with {} resolved package(s).",
+                auto_resolved.len()
+            )?;
+        }
     }
 
-    if !yes && !confirm_apply(deps, &plan, out)? {
+    if !opts.yes && !confirm_apply(deps, &plan, out)? {
         return Ok(EXIT_OK);
+    }
+
+    if !auto_resolved.is_empty() {
+        lock.save(deps.fs.as_ref(), &lock_path)?;
     }
 
     let kind_by_id: BTreeMap<ResourceId, ResourceKind> = resources
@@ -360,15 +482,95 @@ pub fn cmd_apply(
         .map(|r| (r.id().clone(), r.kind()))
         .collect();
 
-    let report = Engine::apply(&resources, &plan, &ctx);
+    let report =
+        run_apply_with_streaming(&resources, &plan, &ctx, cli.json, show_spinner, style, out);
     persist_apply_artifacts(cli, deps, &cfg, &ctx, &mut state, &kind_by_id, &report)?;
-    write_apply_report(out, &report, style, cli.json)?;
+    if cli.json {
+        write_apply_report(out, &report, &style, true)?;
+    } else {
+        write_apply_summary(out, &report)?;
+    }
 
     if report.has_failures() {
         Ok(EXIT_ERROR)
     } else {
         Ok(EXIT_OK)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_noop_apply(
+    cli: &Cli,
+    deps: &RuntimeDeps,
+    yes: bool,
+    plan: &lapctl_core::Plan,
+    lock: &mut Lockfile,
+    lock_path: &Path,
+    auto_resolved: &[ResourceId],
+    style: RenderStyle,
+    out: &mut dyn Write,
+) -> anyhow::Result<i32> {
+    if !auto_resolved.is_empty() {
+        if !yes && !confirm_apply(deps, plan, out)? {
+            return Ok(EXIT_OK);
+        }
+        lock.save(deps.fs.as_ref(), lock_path)?;
+        if cli.json {
+            write_apply_report(out, &lapctl_core::ApplyReport::default(), &style, true)?;
+        } else {
+            writeln!(
+                out,
+                "Updated lapctl.lock with {} resolved package(s). Nothing else to do.",
+                auto_resolved.len()
+            )?;
+        }
+        return Ok(EXIT_OK);
+    }
+    if plan.is_empty() {
+        if cli.json {
+            write_apply_report(out, &lapctl_core::ApplyReport::default(), &style, true)?;
+        } else {
+            writeln!(out, "Nothing to do. This laptop matches lapctl.lock.")?;
+        }
+        return Ok(EXIT_OK);
+    }
+    write_plan(out, plan, &style, cli.json, false)?;
+    Ok(EXIT_OK)
+}
+
+fn run_apply_with_streaming(
+    resources: &[Box<dyn lapctl_core::Resource>],
+    plan: &lapctl_core::Plan,
+    ctx: &lapctl_core::Ctx,
+    as_json: bool,
+    show_spinner: bool,
+    style: RenderStyle,
+    out: &mut dyn Write,
+) -> lapctl_core::ApplyReport {
+    let mut active_spinner: Option<indicatif::ProgressBar> = None;
+    Engine::apply_with_progress(resources, plan, ctx, |event| match event {
+        ApplyEvent::Starting {
+            index,
+            total,
+            action,
+        } => {
+            if show_spinner && action.action.is_executable() {
+                let pb = indicatif::ProgressBar::new_spinner();
+                pb.set_message(format!("[{index}/{total}] {}...", action.id));
+                pb.enable_steady_tick(std::time::Duration::from_millis(80));
+                active_spinner = Some(pb);
+            }
+        }
+        ApplyEvent::Finished { result, .. } => {
+            if let Some(pb) = active_spinner.take() {
+                pb.finish_and_clear();
+            }
+            if !as_json {
+                let _ = write_apply_result_line(out, result, &style);
+                let _ = out.flush();
+            }
+        }
+    })
 }
 
 fn confirm_apply(
@@ -537,11 +739,52 @@ pub fn cmd_status(
     }
 
     write_plan(out, &plan, style, cli.json, false)?;
+    if !cli.json {
+        write_repo_git_status(&ctx, out)?;
+    }
     if plan.is_empty() {
         Ok(EXIT_OK)
     } else {
         Ok(EXIT_CHANGES_OR_DRIFT)
     }
+}
+
+fn write_repo_git_status(ctx: &lapctl_core::Ctx, out: &mut dyn Write) -> std::io::Result<()> {
+    if ctx.runner.which("git").is_none() || !ctx.fs.is_dir(&ctx.repo_dir.join(".git")) {
+        return Ok(());
+    }
+    let Ok(output) = ctx.runner.run(
+        &CommandSpec::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&ctx.repo_dir),
+    ) else {
+        return Ok(());
+    };
+    if !output.success() {
+        return Ok(());
+    }
+    let stdout = output.stdout_str();
+    let changed: Vec<&str> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.get(3..).unwrap_or(line).trim())
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let preview: Vec<&str> = changed.iter().copied().take(3).collect();
+    let more = if changed.len() > 3 {
+        format!(", +{} more", changed.len() - 3)
+    } else {
+        String::new()
+    };
+    writeln!(
+        out,
+        "Repo {}: {} uncommitted change(s) ({}{more}).",
+        ctx.repo_dir.display(),
+        changed.len(),
+        preview.join(", ")
+    )
 }
 
 fn cmd_status_unmanaged(
@@ -562,7 +805,7 @@ fn cmd_status_unmanaged(
         .iter()
         .map(lapctl_core::PackageSpec::resource_id)
         .collect();
-    let mut extras: Vec<ObservedPackage> = Vec::new();
+    let mut observed_by_kind: BTreeMap<InstallerKind, Vec<ObservedPackage>> = BTreeMap::new();
     for (&kind, installer) in installers {
         let observed = if kind == InstallerKind::Brew {
             lapctl_installers::brew::observe_on_request(ctx)
@@ -570,11 +813,28 @@ fn cmd_status_unmanaged(
             installer.observe(ctx)
         };
         if let Ok(list) = observed {
-            for pkg in list {
-                if !managed_ids.contains(&pkg.id) {
-                    extras.push(pkg);
-                }
+            observed_by_kind.insert(kind, list);
+        }
+    }
+
+    let managed_other_bins: BTreeSet<String> = observed_by_kind
+        .iter()
+        .filter(|(k, _)| matches!(k, InstallerKind::Go | InstallerKind::Uv))
+        .flat_map(|(_, list)| list.iter().map(|p| p.name.clone()))
+        .collect();
+
+    let mut extras: Vec<ObservedPackage> = Vec::new();
+    for (kind, list) in observed_by_kind {
+        for pkg in list {
+            if managed_ids.contains(&pkg.id) {
+                continue;
             }
+            if kind == InstallerKind::Url
+                && should_ignore_unmanaged_url(&pkg, &managed_other_bins, ctx)
+            {
+                continue;
+            }
+            extras.push(pkg);
         }
     }
     extras.sort_by(|a, b| a.id.cmp(&b.id));
@@ -601,6 +861,45 @@ fn cmd_status_unmanaged(
         writeln!(out, "  ? {:<34} {ver}", pkg.id)?;
     }
     Ok(EXIT_CHANGES_OR_DRIFT)
+}
+
+fn should_ignore_unmanaged_url(
+    pkg: &ObservedPackage,
+    managed_other_bins: &BTreeSet<String>,
+    ctx: &lapctl_core::Ctx,
+) -> bool {
+    // Go and uv binaries live in `~/.local/bin` and are already reported as `pkg:go:*` / `pkg:uv:*`.
+    if managed_other_bins.contains(&pkg.name) {
+        return true;
+    }
+    let Some(path) = &pkg.path else {
+        return false;
+    };
+    // Skip macOS `.app` bundles in `/Applications` unless declared in config.
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        return true;
+    }
+    // Skip symlinks managed by `uv` (`~/.local/share/uv/...` tool shims and Python versions).
+    if let Ok(target) = ctx.fs.read_link(path) {
+        let target_str = target.to_string_lossy();
+        if target_str.contains("/.local/share/uv/") || target_str.contains("/uv/tools/") {
+            return true;
+        }
+    }
+    // Skip `uv` wrapper scripts whose shebang points into `~/.local/share/uv/`.
+    if let Ok(bytes) = ctx.fs.read(path)
+        && bytes.starts_with(b"#!")
+    {
+        let first_line = bytes.split(|&b| b == b'\n').next().unwrap_or(&[]);
+        let shebang = String::from_utf8_lossy(first_line);
+        if shebang.contains("/.local/share/uv/") || shebang.contains("/uv/tools/") {
+            return true;
+        }
+    }
+    false
 }
 
 /// `lapctl capture`

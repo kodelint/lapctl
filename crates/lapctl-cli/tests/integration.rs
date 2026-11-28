@@ -94,12 +94,39 @@ fn register_brew_stub(runner: &FakeCommandRunner) {
             return Some(Ok(CommandOutput::ok(body)));
         }
         if spec.args.starts_with(&["info".into(), "--json=v2".into()]) {
-            let name = spec.args.last().cloned().unwrap_or_default();
-            let body = serde_json::json!({
-                "formulae": [{ "name": name, "versions": { "stable": "1.8.1" }, "installed": [] }],
-                "casks": []
-            })
-            .to_string();
+            let is_cask = spec.args.iter().any(|a| a == "--cask");
+            let names: Vec<String> = spec
+                .args
+                .iter()
+                .skip(2)
+                .filter(|a| !a.starts_with("--"))
+                .cloned()
+                .collect();
+            let body = if is_cask {
+                let casks: Vec<serde_json::Value> = names
+                    .iter()
+                    .map(|name| {
+                        serde_json::json!({
+                            "token": name,
+                            "version": "1.8.1",
+                            "installed": null
+                        })
+                    })
+                    .collect();
+                serde_json::json!({ "formulae": [], "casks": casks }).to_string()
+            } else {
+                let formulae: Vec<serde_json::Value> = names
+                    .iter()
+                    .map(|name| {
+                        serde_json::json!({
+                            "name": name,
+                            "versions": { "stable": "1.8.1" },
+                            "installed": []
+                        })
+                    })
+                    .collect();
+                serde_json::json!({ "formulae": formulae, "casks": [] }).to_string()
+            };
             return Some(Ok(CommandOutput::ok(body)));
         }
         if spec.args.first().map(String::as_str) == Some("install") {
@@ -644,6 +671,113 @@ fn ux_rules_non_tty_apply_only_skip_doctor_unmanaged_prune_init() {
     );
     assert_eq!(code, EXIT_CHANGES_OR_DRIFT);
     assert!(unm_out.contains("pkg:cargo:hand-installed"));
+}
+
+#[test]
+fn ux_auto_lock_group_filters_duplicates_and_git_dirty_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("devbox");
+    let runner = make_stateful_fake_runner(tmp.path());
+    runner.on_exact(
+        "git",
+        &["status", "--porcelain"],
+        CommandOutput::ok(" M files/zsh/.zshrc\n?? apps/finicky/.finicky.js\n"),
+    );
+    let deps = make_deps(tmp.path(), Arc::clone(&runner), false);
+    setup_sample_repo(&repo, deps.fs.as_ref());
+    deps.fs.create_dir_all(&repo.join(".git")).unwrap();
+
+    // 1. `plan --locked` without lapctl.lock lists ALL missing packages at once.
+    let (code, _, err) = run_cmd(
+        &["--repo", repo.to_str().unwrap(), "plan", "--locked"],
+        &deps,
+    );
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("pkg:brew:jq"), "err: {err}");
+    assert!(err.contains("pkg:cargo:ripgrep"), "err: {err}");
+    assert!(err.contains("pkg:uv:ruff"), "err: {err}");
+
+    // 2. Default `plan` auto-resolves in memory without writing lapctl.lock.
+    let (code, out, err) = run_cmd(&["--repo", repo.to_str().unwrap(), "plan"], &deps);
+    assert_eq!(code, EXIT_CHANGES_OR_DRIFT, "err: {err}");
+    assert!(err.contains("preview only"), "err: {err}");
+    assert!(out.contains("pkg:brew:jq"));
+    assert!(!deps.fs.exists(&repo.join("lapctl.lock")));
+
+    // 3. Group and glob filters on `--only` and `--skip`.
+    let (code, out, _) = run_cmd(
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "plan",
+            "--only",
+            "dotfiles",
+        ],
+        &deps,
+    );
+    assert_eq!(code, EXIT_CHANGES_OR_DRIFT);
+    assert!(out.contains("file:~/.zshrc"));
+    assert!(!out.contains("pkg:brew:jq"));
+
+    let (code, out, _) = run_cmd(
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "plan",
+            "--only",
+            "pkg:*",
+            "--skip",
+            "pkg:brew:*",
+        ],
+        &deps,
+    );
+    assert_eq!(code, EXIT_CHANGES_OR_DRIFT);
+    assert!(out.contains("pkg:cargo:ripgrep"));
+    assert!(!out.contains("pkg:brew:jq"));
+    assert!(!out.contains("file:~/.zshrc"));
+
+    // 4. Default `apply --yes` auto-resolves, writes lapctl.lock, and applies cleanly.
+    let (code, out, err) = run_cmd(&["--repo", repo.to_str().unwrap(), "apply", "--yes"], &deps);
+    assert_eq!(code, EXIT_OK, "apply err: {err}\nout: {out}");
+    assert!(deps.fs.exists(&repo.join("lapctl.lock")));
+    assert!(out.contains("0 failed"));
+
+    // 5. `status --non-interactive` reports dirty git repo footer.
+    let (code, status_out, err) = run_cmd(
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "status",
+            "--non-interactive",
+        ],
+        &deps,
+    );
+    assert!(
+        code == EXIT_OK || code == EXIT_CHANGES_OR_DRIFT,
+        "status err: {err}"
+    );
+    assert!(
+        status_out.contains("2 uncommitted change(s)"),
+        "status_out: {status_out}"
+    );
+
+    // 6. Duplicate package name under multiple installers emits a warning on stderr.
+    deps.fs
+        .write(
+            &repo.join("packages.yaml"),
+            br#"
+toolchains: {}
+packages:
+  - { name: jq, installer: brew }
+  - { name: jq, installer: cargo, version: "1.0.0" }
+"#,
+        )
+        .unwrap();
+    let (_, _, dup_err) = run_cmd(&["--repo", repo.to_str().unwrap(), "plan"], &deps);
+    assert!(
+        dup_err.contains("declared under multiple installers"),
+        "dup_err: {dup_err}"
+    );
 }
 
 fn normalize_duration(text: &str) -> String {

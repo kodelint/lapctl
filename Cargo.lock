@@ -1041,6 +1041,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "dialoguer",
+ "globset",
  "indicatif",
  "insta",
  "lapctl-config",
@@ -1117,7 +1118,9 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "hex",
+ "indicatif",
  "lapctl-core",
+ "plist",
  "secrecy",
  "serde",
  "serde_json",

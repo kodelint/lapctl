@@ -2,7 +2,7 @@
 //! macOS `.dmg`/`.pkg` handling, and quarantine removal.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -68,6 +68,39 @@ impl HttpFetcher for UreqFetcher {
             }
             match req.call() {
                 Ok(mut resp) => {
+                    let content_len = resp
+                        .headers()
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok());
+
+                    if let Some(total) = content_len
+                        && total >= 1_048_576
+                        && std::io::stderr().is_terminal()
+                    {
+                        let pb = indicatif::ProgressBar::new(total);
+                        if let Ok(style) = indicatif::ProgressStyle::with_template(
+                            "  downloading [{bar:28}] {bytes}/{total_bytes} ({bytes_per_sec})",
+                        ) {
+                            pb.set_style(style.progress_chars("=> "));
+                        }
+                        let mut reader = resp.body_mut().as_reader();
+                        let mut bytes = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+                        let mut chunk = vec![0u8; 32 * 1024];
+                        loop {
+                            let n = reader
+                                .read(&mut chunk)
+                                .map_err(|e| CoreError::Network(format!("reading {url}: {e}")))?;
+                            if n == 0 {
+                                break;
+                            }
+                            bytes.extend_from_slice(&chunk[..n]);
+                            pb.inc(n as u64);
+                        }
+                        pb.finish_and_clear();
+                        return Ok(bytes);
+                    }
+
                     let bytes = resp
                         .body_mut()
                         .with_config()
@@ -346,6 +379,15 @@ fn extract_from_zip(bytes: &[u8], bin_name: &str) -> CoreResult<Vec<u8>> {
     Err(CoreError::Archive(format!(
         "binary `{bin_name}` not found in zip archive"
     )))
+}
+
+fn read_app_bundle_version(ctx: &Ctx, info_plist: &Path) -> Option<String> {
+    let bytes = ctx.fs.read(info_plist).ok()?;
+    let val = plist::Value::from_reader(Cursor::new(bytes)).ok()?;
+    let dict = val.as_dictionary()?;
+    dict.get("CFBundleShortVersionString")
+        .and_then(plist::Value::as_string)
+        .map(ToString::to_string)
 }
 
 fn verify_sha256(id: &str, bytes: &[u8], expected: &str) -> CoreResult<()> {
@@ -764,6 +806,45 @@ impl Installer for UrlInstaller {
             }
         }
 
+        // Also detect pre-existing macOS `.app` bundles in `/Applications` via Info.plist version
+        // so migrating an existing Mac does not needlessly re-download matching `.dmg`/`.zip` apps.
+        if ctx.platform.is_macos() && ctx.fs.is_dir(&self.applications_dir) {
+            for entry in ctx.fs.read_dir(&self.applications_dir)? {
+                let Some(file_name) = entry.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !Path::new(file_name)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                {
+                    continue;
+                }
+                let stem = file_name
+                    .strip_suffix(".app")
+                    .or_else(|| file_name.strip_suffix(".APP"))
+                    .unwrap_or(file_name);
+                let lower_name = stem.to_ascii_lowercase();
+                let id = ResourceId::pkg(InstallerKind::Url, &lower_name);
+                if out.iter().any(|p| p.id == id) {
+                    continue;
+                }
+                let info_plist = entry.join("Contents/Info.plist");
+                let version = read_app_bundle_version(ctx, &info_plist);
+                if version.is_some() {
+                    out.push(ObservedPackage {
+                        id,
+                        name: lower_name,
+                        installer: InstallerKind::Url,
+                        version,
+                        sha256: None,
+                        path: Some(entry),
+                        cask: false,
+                        module: None,
+                    });
+                }
+            }
+        }
+
         out.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(out)
     }
@@ -907,7 +988,11 @@ mod tests {
             archive,
         );
 
-        let installer = UrlInstaller::new(Arc::clone(&fetcher) as _);
+        let tmp = tempfile::tempdir().unwrap();
+        let installer = UrlInstaller::with_applications_dir(
+            Arc::clone(&fetcher) as _,
+            tmp.path().join("Applications"),
+        );
         let spec = PackageSpec {
             name: "starship".into(),
             installer: InstallerKind::Url,
@@ -930,7 +1015,6 @@ mod tests {
         assert_eq!(locked.version, "1.24.1");
         assert_eq!(locked.sha256.as_deref(), Some(archive_sha.as_str()));
 
-        let tmp = tempfile::tempdir().unwrap();
         let runner = Arc::new(FakeCommandRunner::new());
         runner.on_prefix("xattr", &["-dr"], CommandOutput::ok(""));
         let fs = Arc::new(LocalFs::new(tmp.path()));
@@ -1124,5 +1208,75 @@ mod tests {
             cmds.iter()
                 .any(|c| c.program == "xattr" && c.args[0] == "-dr")
         );
+    }
+
+    #[test]
+    fn observe_detects_preexisting_app_bundle_version_from_info_plist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps_dir = tmp.path().join("Applications");
+        let fs = Arc::new(LocalFs::new(tmp.path()));
+
+        let plist_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.12</string>
+</dict>
+</plist>"#;
+        fs.write(&apps_dir.join("Herdr.app/Contents/Info.plist"), plist_xml)
+            .unwrap();
+
+        let ctx = Ctx::new(
+            tmp.path(),
+            Arc::new(FakeCommandRunner::new()),
+            Arc::clone(&fs) as _,
+        );
+        let installer = Arc::new(UrlInstaller::with_applications_dir(
+            Arc::new(FakeHttpFetcher::new()),
+            &apps_dir,
+        ));
+        let observed = installer.observe(&ctx).unwrap();
+        let app = observed.iter().find(|p| p.name == "herdr").unwrap();
+        assert_eq!(app.version.as_deref(), Some("0.1.12"));
+        assert!(app.sha256.is_none());
+
+        // Matching version via Info.plist should plan as up-to-date even without a receipt.
+        let locked_same = LockedPackage {
+            id: ResourceId::pkg(InstallerKind::Url, "herdr"),
+            name: "herdr".into(),
+            installer: InstallerKind::Url,
+            version: "0.1.12".into(),
+            platform: Platform::AARCH64_APPLE_DARWIN.into(),
+            url: Some("https://example.test/Herdr.zip".into()),
+            sha256: Some("a".repeat(64)),
+            cask: false,
+            tap: None,
+            features: vec![],
+            git: None,
+            module: None,
+            python: None,
+            bin: Some("Herdr".into()),
+            needs_sudo: false,
+        };
+        let batch = Arc::new(crate::BatchObserver::new());
+        let res_same =
+            crate::PackageResource::new(locked_same.clone(), installer.clone(), batch.clone(), &[]);
+        let obs = lapctl_core::Resource::observe(&res_same, &ctx).unwrap();
+        assert!(
+            lapctl_core::Resource::plan(&res_same, &obs, &ctx)
+                .unwrap()
+                .is_none()
+        );
+
+        // Newer version in lock should plan an Update.
+        let mut locked_newer = locked_same;
+        locked_newer.version = "0.2.0".into();
+        let res_newer = crate::PackageResource::new(locked_newer, installer, batch, &[]);
+        let obs_newer = lapctl_core::Resource::observe(&res_newer, &ctx).unwrap();
+        let action = lapctl_core::Resource::plan(&res_newer, &obs_newer, &ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(action.action, lapctl_core::ActionKind::Update);
     }
 }

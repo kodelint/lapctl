@@ -163,6 +163,26 @@ pub fn brew_cmd(args: &[&str]) -> CommandSpec {
         .env("HOMEBREW_NO_AUTO_UPDATE", "1")
 }
 
+fn locked_brew(spec: &PackageSpec, version: String, platform: &Platform) -> LockedPackage {
+    LockedPackage {
+        id: spec.resource_id(),
+        name: spec.name.clone(),
+        installer: InstallerKind::Brew,
+        version,
+        platform: platform.triple().to_string(),
+        url: None,
+        sha256: None,
+        cask: spec.cask,
+        tap: spec.tap.clone(),
+        features: Vec::new(),
+        git: None,
+        module: None,
+        python: None,
+        bin: None,
+        needs_sudo: false,
+    }
+}
+
 impl Installer for BrewInstaller {
     fn kind(&self) -> InstallerKind {
         InstallerKind::Brew
@@ -224,6 +244,77 @@ impl Installer for BrewInstaller {
             bin: None,
             needs_sudo: false,
         })
+    }
+
+    fn resolve_batch(
+        &self,
+        specs: &[&PackageSpec],
+        platform: &Platform,
+    ) -> CoreResult<Vec<LockedPackage>> {
+        let mut versions: std::collections::BTreeMap<(bool, String), String> =
+            std::collections::BTreeMap::new();
+
+        let formulae: Vec<&str> = specs
+            .iter()
+            .filter(|s| !s.cask && matches!(s.version.as_deref(), None | Some("latest")))
+            .map(|s| s.name.as_str())
+            .collect();
+        let casks: Vec<&str> = specs
+            .iter()
+            .filter(|s| s.cask && matches!(s.version.as_deref(), None | Some("latest")))
+            .map(|s| s.name.as_str())
+            .collect();
+
+        if !formulae.is_empty() {
+            let mut cmd = CommandSpec::new("brew")
+                .args(["info", "--json=v2", "--formula"])
+                .env("HOMEBREW_NO_AUTO_UPDATE", "1");
+            for name in &formulae {
+                cmd = cmd.arg(*name);
+            }
+            if let Ok(out) = self.runner.run(&cmd)
+                && out.success()
+                && let Ok(parsed) = parse_brew_info_json(&out.stdout_str())
+            {
+                for item in parsed {
+                    if let Some(ver) = item.version {
+                        versions.insert((false, item.name), ver);
+                    }
+                }
+            }
+        }
+
+        if !casks.is_empty() {
+            let mut cmd = CommandSpec::new("brew")
+                .args(["info", "--json=v2", "--cask"])
+                .env("HOMEBREW_NO_AUTO_UPDATE", "1");
+            for name in &casks {
+                cmd = cmd.arg(*name);
+            }
+            if let Ok(out) = self.runner.run(&cmd)
+                && out.success()
+                && let Ok(parsed) = parse_brew_info_json(&out.stdout_str())
+            {
+                for item in parsed {
+                    if let Some(ver) = item.version {
+                        versions.insert((true, item.name), ver);
+                    }
+                }
+            }
+        }
+
+        let mut resolved = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if let Some(ver) = spec.version.as_deref().filter(|v| *v != "latest") {
+                resolved.push(locked_brew(spec, ver.to_string(), platform));
+            } else if let Some(ver) = versions.get(&(spec.cask, spec.name.clone())) {
+                resolved.push(locked_brew(spec, ver.clone(), platform));
+            } else {
+                // Fallback to per-package resolve (handles tapped full names or partial failures).
+                resolved.push(self.resolve(spec, platform)?);
+            }
+        }
+        Ok(resolved)
     }
 
     fn observe(&self, ctx: &Ctx) -> CoreResult<Vec<ObservedPackage>> {
@@ -455,5 +546,66 @@ mod tests {
         let mut force_ctx = ctx;
         force_ctx.force = true;
         installer.install(&pkg, &force_ctx).unwrap();
+    }
+
+    #[test]
+    fn resolve_batch_fetches_multiple_formulae_and_casks_in_two_calls() {
+        let runner =
+            Arc::new(FakeCommandRunner::new().with_binary("brew", "/opt/homebrew/bin/brew"));
+        runner.on_exact(
+            "brew",
+            &["info", "--json=v2", "--formula", "jq", "fd"],
+            CommandOutput::ok(
+                r#"{"formulae":[
+                    {"name":"jq","versions":{"stable":"1.8.1"},"installed":[]},
+                    {"name":"fd","versions":{"stable":"10.2.0"},"installed":[]}
+                ],"casks":[]}"#,
+            ),
+        );
+        runner.on_exact(
+            "brew",
+            &["info", "--json=v2", "--cask", "ghostty", "warp"],
+            CommandOutput::ok(
+                r#"{"formulae":[],"casks":[
+                    {"token":"ghostty","version":"1.2.3","installed":null},
+                    {"token":"warp","version":"0.2026.11","installed":null}
+                ]}"#,
+            ),
+        );
+
+        let brew_spec = |name: &str, cask: bool| PackageSpec {
+            name: name.into(),
+            installer: InstallerKind::Brew,
+            version: None,
+            cask,
+            tap: None,
+            features: Vec::new(),
+            git: None,
+            module: None,
+            python: None,
+            url: None,
+            github: None,
+            asset: None,
+            bin: None,
+            sha256: None,
+        };
+        let specs = [
+            brew_spec("jq", false),
+            brew_spec("fd", false),
+            brew_spec("ghostty", true),
+            brew_spec("warp", true),
+        ];
+        let spec_refs: Vec<&PackageSpec> = specs.iter().collect();
+        let installer = BrewInstaller::with_runner(Arc::clone(&runner) as _);
+        let platform = Platform::new(Platform::AARCH64_APPLE_DARWIN);
+        let locked = installer.resolve_batch(&spec_refs, &platform).unwrap();
+
+        assert_eq!(locked.len(), 4);
+        assert_eq!(locked[0].version, "1.8.1");
+        assert_eq!(locked[1].version, "10.2.0");
+        assert_eq!(locked[2].version, "1.2.3");
+        assert_eq!(locked[3].version, "0.2026.11");
+        // Exactly 2 brew invocations (1 for all formulae, 1 for all casks).
+        assert_eq!(runner.recorded().len(), 2);
     }
 }

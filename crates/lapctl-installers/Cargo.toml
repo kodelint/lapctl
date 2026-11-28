@@ -11,7 +11,9 @@ workspace = true
 [dependencies]
 flate2.workspace = true
 hex.workspace = true
+indicatif.workspace = true
 lapctl-core.workspace = true
+plist.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

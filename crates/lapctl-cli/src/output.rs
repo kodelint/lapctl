@@ -237,6 +237,61 @@ fn write_diff_line(w: &mut dyn Write, line: &str, color: bool) -> std::io::Resul
     }
 }
 
+/// Write one formatted line for a completed or skipped resource during `lapctl apply`.
+pub fn write_apply_result_line(
+    w: &mut dyn Write,
+    res: &ResourceResult,
+    style: &RenderStyle,
+) -> std::io::Result<()> {
+    match res {
+        ResourceResult::Applied(outcome) => {
+            let tag = if style.color {
+                "ok".green().to_string()
+            } else {
+                "ok".to_string()
+            };
+            if let Some(bak) = &outcome.backup_path {
+                writeln!(
+                    w,
+                    "  [{tag}] {} ({}, backup: {})",
+                    outcome.id,
+                    outcome.message,
+                    bak.display()
+                )
+            } else {
+                writeln!(w, "  [{tag}] {} ({})", outcome.id, outcome.message)
+            }
+        }
+        ResourceResult::Skipped { id, reason } => {
+            let tag = if style.color {
+                "skip".yellow().to_string()
+            } else {
+                "skip".to_string()
+            };
+            writeln!(w, "  [{tag}] {id} ({reason})")
+        }
+        ResourceResult::Failed { id, error } => {
+            let tag = if style.color {
+                "fail".red().bold().to_string()
+            } else {
+                "fail".to_string()
+            };
+            writeln!(w, "  [{tag}] {id}: {error}")
+        }
+    }
+}
+
+/// Write the final tally line after all resources finish applying.
+pub fn write_apply_summary(w: &mut dyn Write, report: &ApplyReport) -> std::io::Result<()> {
+    writeln!(
+        w,
+        "\nApply complete: {} succeeded, {} skipped, {} failed.",
+        report.succeeded(),
+        report.skipped(),
+        report.failed()
+    )
+}
+
 /// Write a concise summary of an [`ApplyReport`].
 pub fn write_apply_report(
     w: &mut dyn Write,
@@ -265,51 +320,10 @@ pub fn write_apply_report(
     }
 
     for res in &report.results {
-        match res {
-            ResourceResult::Applied(outcome) => {
-                let tag = if style.color {
-                    "ok".green().to_string()
-                } else {
-                    "ok".to_string()
-                };
-                if let Some(bak) = &outcome.backup_path {
-                    writeln!(
-                        w,
-                        "  [{tag}] {} ({}, backup: {})",
-                        outcome.id,
-                        outcome.message,
-                        bak.display()
-                    )?;
-                } else {
-                    writeln!(w, "  [{tag}] {} ({})", outcome.id, outcome.message)?;
-                }
-            }
-            ResourceResult::Skipped { id, reason } => {
-                let tag = if style.color {
-                    "skip".yellow().to_string()
-                } else {
-                    "skip".to_string()
-                };
-                writeln!(w, "  [{tag}] {id} ({reason})")?;
-            }
-            ResourceResult::Failed { id, error } => {
-                let tag = if style.color {
-                    "fail".red().bold().to_string()
-                } else {
-                    "fail".to_string()
-                };
-                writeln!(w, "  [{tag}] {id}: {error}")?;
-            }
-        }
+        write_apply_result_line(w, res, style)?;
     }
 
-    writeln!(
-        w,
-        "\nApply complete: {} succeeded, {} skipped, {} failed.",
-        report.succeeded(),
-        report.skipped(),
-        report.failed()
-    )
+    write_apply_summary(w, report)
 }
 
 /// Single check entry in `lapctl doctor`.

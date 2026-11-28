@@ -17,6 +17,7 @@ anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 dialoguer.workspace = true
+globset.workspace = true
 indicatif.workspace = true
 lapctl-config.workspace = true
 lapctl-core.workspace = true

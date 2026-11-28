@@ -47,6 +47,24 @@ pub struct LoadedConfig {
     pub secrets: SecretsFile,
 }
 
+impl LoadedConfig {
+    /// Return package names declared under more than one installer (for example both `cargo` and `brew`).
+    pub fn duplicate_package_names(&self) -> Vec<(String, Vec<InstallerKind>)> {
+        let mut by_name: BTreeMap<&str, Vec<InstallerKind>> = BTreeMap::new();
+        for pkg in &self.packages {
+            let entry = by_name.entry(pkg.name.as_str()).or_default();
+            if !entry.contains(&pkg.installer) {
+                entry.push(pkg.installer);
+            }
+        }
+        by_name
+            .into_iter()
+            .filter(|(_, kinds)| kinds.len() > 1)
+            .map(|(name, kinds)| (name.to_string(), kinds))
+            .collect()
+    }
+}
+
 /// Parse a YAML file with strict schema checking and rich `miette` diagnostics.
 pub fn parse_yaml<T: DeserializeOwned>(filename: &str, content: &str) -> ConfigResult<T> {
     if content.trim().is_empty() {

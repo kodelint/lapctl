@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use globset::{Glob, GlobMatcher};
 use lapctl_config::LoadedConfig;
 use lapctl_core::{
-    CoreError, CoreResult, Ctx, Installer, InstallerKind, Resource, ResourceId, ResourceKind,
+    CoreError, CoreResult, Ctx, Installer, InstallerKind, Plan, PlannedAction, Resource,
+    ResourceId, ResourceKind,
 };
 use lapctl_files::{DotfileResource, PlistResource};
 use lapctl_installers::{
@@ -167,18 +169,34 @@ fn push_toolchains_and_packages(
     }
 
     let batch = Arc::new(BatchObserver::new());
+    let mut missing: Vec<String> = Vec::new();
+    let mut matched: Vec<(&lapctl_core::PackageSpec, lapctl_core::LockedPackage)> = Vec::new();
     for spec in &config.packages {
         let id = spec.resource_id();
-        let locked = match lock.find_package(&id, &ctx.platform) {
-            Some(l) => l.clone(),
-            None if require_lock => {
-                return Err(CoreError::MissingLockEntry {
-                    id: id.to_string(),
-                    platform: ctx.platform.triple().to_string(),
-                });
-            }
-            None => continue,
-        };
+        match lock.find_package(&id, &ctx.platform) {
+            Some(l) => matched.push((spec, l.clone())),
+            None if require_lock => missing.push(id.to_string()),
+            None => {}
+        }
+    }
+
+    if !missing.is_empty() {
+        missing.sort();
+        if missing.len() == 1 {
+            return Err(CoreError::MissingLockEntry {
+                id: missing.remove(0),
+                platform: ctx.platform.triple().to_string(),
+            });
+        }
+        return Err(CoreError::Other(format!(
+            "{} packages missing from `lapctl.lock` on platform `{}`:\n  {}\nrun `lapctl lock` or omit `--locked`",
+            missing.len(),
+            ctx.platform.triple(),
+            missing.join("\n  ")
+        )));
+    }
+
+    for (spec, locked) in matched {
         let installer = installers.get(&spec.installer).ok_or_else(|| {
             CoreError::Other(format!("no installer registered for `{}`", spec.installer))
         })?;
@@ -191,4 +209,105 @@ fn push_toolchains_and_packages(
     }
 
     Ok(())
+}
+
+/// Filter a [`Plan`] by resource IDs, group aliases (`dotfiles`, `apps`, `packages`, `toolchains`,
+/// `secrets`, `hooks`), or glob patterns (`file:*`, `pkg:brew:*`).
+pub fn filter_plan(plan: &Plan, only: &[String], skip: &[String]) -> Plan {
+    let only_rules = compile_filter_rules(only);
+    let skip_rules = compile_filter_rules(skip);
+
+    let actions = plan
+        .actions
+        .iter()
+        .filter(|a| {
+            let keep_only = only_rules.is_empty() || only_rules.iter().any(|r| r.matches(a));
+            let excluded = skip_rules.iter().any(|r| r.matches(a));
+            keep_only && !excluded
+        })
+        .cloned()
+        .collect();
+
+    Plan {
+        actions,
+        observed_count: plan.observed_count,
+        observed: plan.observed.clone(),
+        duration_ms: plan.duration_ms,
+    }
+}
+
+enum FilterRule {
+    Group(FilterGroup),
+    Glob(GlobMatcher),
+    Exact(String),
+}
+
+#[derive(Clone, Copy)]
+enum FilterGroup {
+    Toolchains,
+    Packages,
+    Dotfiles,
+    Apps,
+    Secrets,
+    Hooks,
+}
+
+impl FilterGroup {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "toolchain" | "toolchains" => Some(Self::Toolchains),
+            "pkg" | "package" | "packages" => Some(Self::Packages),
+            "file" | "files" | "dotfile" | "dotfiles" => Some(Self::Dotfiles),
+            "app" | "apps" => Some(Self::Apps),
+            "secret" | "secrets" => Some(Self::Secrets),
+            "hook" | "hooks" => Some(Self::Hooks),
+            _ => None,
+        }
+    }
+
+    fn matches(self, kind: ResourceKind) -> bool {
+        match self {
+            Self::Toolchains => kind == ResourceKind::Toolchain,
+            Self::Packages => kind == ResourceKind::Package,
+            Self::Dotfiles => kind == ResourceKind::Dotfile,
+            Self::Apps => matches!(
+                kind,
+                ResourceKind::AppConfig | ResourceKind::Plist | ResourceKind::App
+            ),
+            Self::Secrets => matches!(
+                kind,
+                ResourceKind::Secret | ResourceKind::SecretFile | ResourceKind::ShellHook
+            ),
+            Self::Hooks => kind == ResourceKind::PostInstallHook,
+        }
+    }
+}
+
+impl FilterRule {
+    fn matches(&self, action: &PlannedAction) -> bool {
+        match self {
+            Self::Group(group) => group.matches(action.kind),
+            Self::Glob(matcher) => matcher.is_match(action.id.as_str()),
+            Self::Exact(raw) => action.id.as_str() == raw,
+        }
+    }
+}
+
+fn compile_filter_rules(patterns: &[String]) -> Vec<FilterRule> {
+    patterns
+        .iter()
+        .map(|raw| raw.trim())
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            if let Some(group) = FilterGroup::parse(raw) {
+                return FilterRule::Group(group);
+            }
+            if (raw.contains('*') || raw.contains('?') || raw.contains('['))
+                && let Ok(glob) = Glob::new(raw)
+            {
+                return FilterRule::Glob(glob.compile_matcher());
+            }
+            FilterRule::Exact(raw.to_string())
+        })
+        .collect()
 }

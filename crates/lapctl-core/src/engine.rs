@@ -92,6 +92,29 @@ impl DependencyGraph {
     }
 }
 
+/// Progress notifications emitted while [`Engine::apply_with_progress`] executes a [`Plan`].
+#[derive(Debug)]
+pub enum ApplyEvent<'a> {
+    /// About to execute a planned action (`index` is 1-based out of `total`).
+    Starting {
+        /// 1-based position in the plan.
+        index: usize,
+        /// Total actions in the plan.
+        total: usize,
+        /// Planned action starting now.
+        action: &'a PlannedAction,
+    },
+    /// Completed or skipped a planned action.
+    Finished {
+        /// 1-based position in the plan.
+        index: usize,
+        /// Total actions in the plan.
+        total: usize,
+        /// Outcome for this resource.
+        result: &'a ResourceResult,
+    },
+}
+
 /// Core execution engine orchestrating parallel observation, planning, and per-resource apply.
 #[derive(Debug, Default)]
 pub struct Engine;
@@ -170,43 +193,66 @@ impl Engine {
 
     /// Execute a [`Plan`] in dependency order, isolating failures per resource.
     pub fn apply(resources: &[Box<dyn Resource>], plan: &Plan, ctx: &Ctx) -> ApplyReport {
+        Self::apply_with_progress(resources, plan, ctx, |_| {})
+    }
+
+    /// Execute a [`Plan`] in dependency order, invoking `on_event` before and after each action.
+    pub fn apply_with_progress<F>(
+        resources: &[Box<dyn Resource>],
+        plan: &Plan,
+        ctx: &Ctx,
+        mut on_event: F,
+    ) -> ApplyReport
+    where
+        F: FnMut(ApplyEvent<'_>),
+    {
         let by_id: BTreeMap<&ResourceId, &dyn Resource> =
             resources.iter().map(|r| (r.id(), r.as_ref())).collect();
 
         let mut report = ApplyReport::default();
+        let total = plan.actions.len();
 
-        for action in &plan.actions {
-            if !action.action.is_executable() {
-                report.results.push(ResourceResult::Skipped {
+        for (idx, action) in plan.actions.iter().enumerate() {
+            let position = idx + 1;
+            on_event(ApplyEvent::Starting {
+                index: position,
+                total,
+                action,
+            });
+
+            let result = if !action.action.is_executable() {
+                ResourceResult::Skipped {
                     id: action.id.clone(),
                     reason: action.summary.clone(),
-                });
-                continue;
-            }
-
-            let Some(resource) = by_id.get(&action.id) else {
-                report.results.push(ResourceResult::Failed {
+                }
+            } else if let Some(resource) = by_id.get(&action.id) {
+                if ctx.dry_run {
+                    ResourceResult::Skipped {
+                        id: action.id.clone(),
+                        reason: format!("dry-run: {}", action.summary),
+                    }
+                } else {
+                    match resource.apply(action, ctx) {
+                        Ok(outcome) => ResourceResult::Applied(outcome),
+                        Err(err) => ResourceResult::Failed {
+                            id: action.id.clone(),
+                            error: err.to_string(),
+                        },
+                    }
+                }
+            } else {
+                ResourceResult::Failed {
                     id: action.id.clone(),
                     error: format!("resource `{}` is not registered in the engine", action.id),
-                });
-                continue;
+                }
             };
 
-            if ctx.dry_run {
-                report.results.push(ResourceResult::Skipped {
-                    id: action.id.clone(),
-                    reason: format!("dry-run: {}", action.summary),
-                });
-                continue;
-            }
-
-            match resource.apply(action, ctx) {
-                Ok(outcome) => report.results.push(ResourceResult::Applied(outcome)),
-                Err(err) => report.results.push(ResourceResult::Failed {
-                    id: action.id.clone(),
-                    error: err.to_string(),
-                }),
-            }
+            on_event(ApplyEvent::Finished {
+                index: position,
+                total,
+                result: &result,
+            });
+            report.results.push(result);
         }
 
         report

@@ -185,8 +185,20 @@ pub trait Installer: Send + Sync {
 
     /// Resolve a package spec into an exact, checksummed lock entry.
     ///
-    /// Called only by `lapctl lock`.
+    /// Called only by `lapctl lock` or auto-lock resolution.
     fn resolve(&self, spec: &PackageSpec, platform: &Platform) -> CoreResult<LockedPackage>;
+
+    /// Resolve a batch of package specs for the same installer.
+    ///
+    /// Defaults to calling [`Installer::resolve`] per spec; installers like Homebrew override this
+    /// to resolve all packages in a single subprocess call.
+    fn resolve_batch(
+        &self,
+        specs: &[&PackageSpec],
+        platform: &Platform,
+    ) -> CoreResult<Vec<LockedPackage>> {
+        specs.iter().map(|s| self.resolve(s, platform)).collect()
+    }
 
     /// Perform one batched observation of all packages managed by this backend.
     fn observe(&self, ctx: &Ctx) -> CoreResult<Vec<ObservedPackage>>;

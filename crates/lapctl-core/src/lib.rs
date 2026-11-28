@@ -18,7 +18,7 @@ pub use command::{
     CommandOutput, CommandRunner, CommandSpec, FakeCommandRunner, SystemCommandRunner,
 };
 pub use ctx::Ctx;
-pub use engine::{DependencyGraph, Engine};
+pub use engine::{ApplyEvent, DependencyGraph, Engine};
 pub use error::{CoreError, CoreResult};
 pub use fs::{Fs, LocalFs};
 pub use hash::{

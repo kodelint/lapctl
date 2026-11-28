@@ -180,6 +180,10 @@ impl Resource for DotfileResource {
                     return Ok(None);
                 }
 
+                let same_content = !is_symlink
+                    && observed.content_hash.is_some()
+                    && sha256_file(ctx.fs.as_ref(), &src_path).ok() == observed.content_hash;
+
                 Ok(Some(PlannedAction {
                     id: self.id.clone(),
                     kind: self.kind,
@@ -187,7 +191,7 @@ impl Resource for DotfileResource {
                     summary: format!("relink -> {}", self.config.source),
                     detail: None,
                     remediation: None,
-                    destructive: !is_symlink,
+                    destructive: !is_symlink && !same_content,
                     needs_sudo: false,
                     dependencies: self.dependencies.clone(),
                 }))
@@ -443,5 +447,53 @@ mod tests {
         let outcome2 = res2.apply(&force_action, &ctx).unwrap();
         assert!(outcome2.backup_path.is_some());
         assert!(fs.exists(outcome2.backup_path.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn link_mode_identical_plain_file_is_non_destructive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = Arc::new(LocalFs::new(tmp.path()));
+        let repo = tmp.path().join("repo");
+        fs.write(&repo.join("files/zsh/.zshrc"), b"export EDITOR=hx\n")
+            .unwrap();
+        // Existing plain file with identical content.
+        fs.write(&fs.expand_tilde("~/.zshrc"), b"export EDITOR=hx\n")
+            .unwrap();
+
+        let ctx = Ctx::new(
+            &repo,
+            Arc::new(FakeCommandRunner::new()),
+            Arc::clone(&fs) as _,
+        );
+        let res = DotfileResource::new(
+            DotfileConfig {
+                path: "~/.zshrc".into(),
+                source: "files/zsh/.zshrc".into(),
+                mode: FileMode::Link,
+                permissions: None,
+            },
+            ResourceKind::Dotfile,
+            BTreeMap::new(),
+            None,
+            vec![],
+            vec![],
+        );
+
+        let same_act = res
+            .plan(&res.observe(&ctx).unwrap(), &ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(same_act.action, ActionKind::Update);
+        assert!(!same_act.destructive);
+
+        // Differing content must remain destructive so typed confirmation applies.
+        fs.write(&fs.expand_tilde("~/.zshrc"), b"export EDITOR=vim\n")
+            .unwrap();
+        let diff_act = res
+            .plan(&res.observe(&ctx).unwrap(), &ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(diff_act.action, ActionKind::Update);
+        assert!(diff_act.destructive);
     }
 }
