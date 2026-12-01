@@ -1,148 +1,162 @@
 # lapctl
 
-`lapctl` is a single Rust binary that turns a git repository into a reproducible macOS (Apple Silicon) developer laptop.
+[![CI](https://github.com/kodelint/lapctl/actions/workflows/ci.yml/badge.svg)](https://github.com/kodelint/lapctl/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/kodelint/lapctl?display_name=tag)](https://github.com/kodelint/lapctl/releases)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
+[![macOS Apple Silicon](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-black.svg)](https://github.com/kodelint/lapctl)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Run it on a fresh Mac to install toolchains, packages, dotfiles, app configs, and shell hooks. Run it again and it changes nothing.
+One Rust binary that builds a macOS (Apple Silicon) dev machine from a git repo.
 
-## Bootstrap a Fresh Mac
+Declare your toolchains, packages, dotfiles, app configs, and secrets requirements in YAML. Run `lapctl apply` on a new Mac and it installs everything, backs up anything it touches, and locks exact versions. Run it again and it does nothing.
+
+## Install
+
+On a fresh Mac:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kodelint/lapctl/main/scripts/bootstrap.sh | sh
 ```
 
-The bootstrap script installs Xcode Command Line Tools and Homebrew if missing, downloads the prebuilt `lapctl` binary with SHA256 verification, optionally clones your config repo (`LAPCTL_REPO_URL`), and runs `lapctl doctor` and `lapctl plan`.
+That script installs Xcode Command Line Tools and Homebrew if they're missing, downloads the release binary with SHA256 verification, optionally clones your config repo (`LAPCTL_REPO_URL`), and runs `lapctl doctor` and `lapctl plan`.
 
-## Five-Minute Quickstart
-
-1. Initialize a config repository:
+Or build from source (needs Rust 1.89+):
 
 ```sh
-lapctl init --repo ~/devbox
+cargo build --release -p lapctl-cli
+install -m 0755 target/release/lapctl ~/.local/bin/lapctl
 ```
 
-2. Edit `packages.yaml`, `dotfiles.yaml`, `apps.yaml`, and `secrets.yaml` inside `~/devbox`, or adopt existing config files:
+## Day-to-day workflow
+
+Most days you only need `plan`, `apply`, and `upgrade`. You don't have to run `lapctl lock` manually; `plan` previews new packages in memory, and `apply` writes `lapctl.lock` right after you confirm.
 
 ```sh
+# 1. Start a config repo (once)
+lapctl init --repo ~/devbox
+
+# 2. Pull existing configs into the repo
 lapctl capture ghostty
 lapctl capture ~/.zshrc
-```
 
-3. Resolve versions and SHA256 checksums into `lapctl.lock`:
-
-```sh
-lapctl lock --repo ~/devbox
-```
-
-4. Preview changes without mutating your laptop:
-
-```sh
+# 3. Preview what would change (read-only)
 lapctl plan --repo ~/devbox
-```
+lapctl plan --only dotfiles,apps
+lapctl plan --skip 'pkg:brew:*'
 
-5. Apply the plan:
-
-```sh
+# 4. Review the plan, confirm, update lapctl.lock, and apply
 lapctl apply --repo ~/devbox
+
+# 5. Check for newer upstream releases across brew, cargo, go, uv, and GitHub
+lapctl upgrade --check
+lapctl upgrade --only cargo,go
+
+# 6. Compare two Macs
+lapctl fingerprint --json > laptop-a.json
+lapctl fingerprint --diff laptop-a.json
 ```
 
-6. Verify two laptops match:
+Pass `--locked` to `plan` or `apply` in CI if you want missing lock entries to fail hard. `lapctl lock` stays around for `--upgrade` and troubleshooting.
 
-```sh
-lapctl fingerprint --repo ~/devbox --json > laptop-a.json
-# On the second laptop:
-lapctl fingerprint --repo ~/devbox --diff laptop-a.json
-```
+## Config layout
 
-## Repository Layout
+Your config lives in a normal git repo (default `~/devbox`, or `$LAPCTL_REPO`):
 
 ```text
 ~/devbox/
-  lapctl.yaml       # Root config: default_profile, profiles, host overlays, variables
-  packages.yaml     # Toolchains, packages (cargo, brew, uv, go, url), post-install hooks
-  dotfiles.yaml     # Managed dotfiles (link, render, copy)
-  apps.yaml         # App installs, config files, and macOS XML plists
-  secrets.yaml      # Required secret key names and unmanaged secret file paths (no values)
-  lapctl.lock       # Committed lockfile written only by `lapctl lock`
-  files/            # Dotfile sources and MiniJinja templates
-  apps/             # App configuration files and XML plists
+  lapctl.yaml     # Default profile, profile inheritance, variables, extra includes
+  packages.yaml   # Toolchains (rust, go, python), packages, post-install hooks
+  dotfiles.yaml   # Dotfiles (link, render, or copy)
+  apps.yaml       # Desktop/CLI apps, their configs, and macOS XML plists
+  secrets.yaml    # Required env var names and secret file paths (never values)
+  lapctl.lock     # Pinned versions, URLs, commit SHAs, and SHA256 checksums
+  files/          # Dotfile sources and MiniJinja templates
+  apps/           # App configs, plists, and optional profile overlays
 ```
 
-Uncommitted machine state lives outside the repo:
+Machine-local state stays outside the repo:
 
-- `~/.local/state/lapctl/state.json` (ownership and last-written hashes)
-- `~/.local/state/lapctl/backups/<timestamp>/` (backups taken before overwriting files)
+- `~/.local/state/lapctl/state.json` (tracks ownership and last-written file hashes)
+- `~/.local/state/lapctl/backups/<timestamp>/` (backups taken before overwriting any file)
 - `~/.local/state/lapctl/logs/<timestamp>.log` (apply logs)
-- `~/.cache/lapctl/downloads/<sha256>` (cached URL artifacts)
+- `~/.cache/lapctl/downloads/<sha256>` (cached URL downloads)
 - `~/.config/lapctl/secrets.env` (mode `0600` local secrets, never committed)
 
-## Configuration Reference
+## Writing config
 
-Export the full JSON Schema for editor validation and autocomplete:
+### Packages (`packages.yaml`)
 
-```sh
-lapctl schema > docs/schema.json
-```
-
-### `packages.yaml`
+Leave `version:` out to let `lapctl.lock` manage the pin and allow `lapctl upgrade` to bump it. Add `version: "x.y.z"` on any entry you want frozen.
 
 ```yaml
 toolchains:
-  rust: { channel: "1.91.0", components: [rustfmt, clippy, rust-analyzer] }
-  go: "1.25.4"
-  python: "3.13.1"
+  rust: { channel: "1.99.1", components: [rustfmt, clippy, rust-analyzer] }
+  go: "1.26.4"
+  python: "3.14.6"
 
 packages:
-  - { name: ripgrep, installer: cargo, version: "14.1.1" }
-  - { name: ruff, installer: uv, version: "0.8.4" }
-  - { name: golangci-lint, installer: go, module: github.com/golangci/golangci-lint/v2/cmd/golangci-lint, version: v2.6.0 }
-  - { name: jq, installer: brew }
-  - { name: ghostty, installer: brew, cask: true }
-  - name: starship
+  - { name: bat, installer: cargo }
+  - { name: starship, installer: cargo, git: "https://github.com/kodelint/starship", branch: enable_git_user }
+  - { name: gopls, installer: go, module: golang.org/x/tools/gopls }
+  - { name: ruff, installer: uv }
+  - { name: helix, installer: brew }
+  - { name: warp, installer: brew, cask: true }
+  - name: jaq
     installer: url
-    github: starship/starship
-    version: latest
-    asset: "starship-{arch}-apple-darwin.tar.gz"
-    bin: starship
+    github: 01mf02/jaq
+    asset: "jaq-{arch}-apple-darwin"
+    bin: jaq
 
 hooks:
-  - name: bat-cache
-    command: "bat cache --build"
-    creates: ~/.cache/bat/themes.bin
-    depends_on: [pkg:brew:bat]
+  - name: helix-lldb-dap-symlink
+    command: 'mkdir -p "$HOME/.local/bin" && ln -sf "$(xcrun --find lldb-dap)" "$HOME/.local/bin/lldb-dap"'
+    creates: ~/.local/bin/lldb-dap
 ```
 
-### `dotfiles.yaml` and `apps.yaml`
+### Dotfiles (`dotfiles.yaml` and `apps.yaml`)
 
-- `link` (default): symlink into the repository.
-- `render`: render a `MiniJinja` template using profile variables.
-- `copy`: write a plain file and track its last-written SHA256 hash.
+Three delivery modes:
 
-### `secrets.yaml`
+- `link` (default): symlink into the repo.
+- `render`: render a MiniJinja template with profile variables (`{{ email }}`, `{{ profile }}`).
+- `copy`: write a plain file and track its SHA256 hash in `state.json` (handy for apps like Zed that replace symlinks on save).
+
+### Secrets (`secrets.yaml`)
+
+Secret values never touch git. `secrets.yaml` only lists key names and file paths that must exist with mode `0600`:
 
 ```yaml
 secrets_file: ~/.config/lapctl/secrets.env
 shells: [zsh, bash]
-required: [GITHUB_TOKEN, ANTHROPIC_API_KEY, NPM_TOKEN]
+required: [GITHUB_TOKEN, ANTHROPIC_API_KEY]
 secret_files:
   - { path: ~/.aws/credentials, mode: "0600" }
 ```
 
-Manage secrets locally (values are never printed except by piped `secrets env`):
+Manage them locally:
 
 ```sh
-lapctl secrets import /Volumes/USB/secrets.env
 lapctl secrets set GITHUB_TOKEN
+lapctl secrets import /Volumes/USB/secrets.env
 lapctl secrets list
 lapctl secrets check
 ```
 
-## Exit Codes
+Your shell loads them on startup via `eval "$(lapctl secrets env --shell zsh)"`. That command takes a fast path that skips YAML parsing and finishes in a few milliseconds. `lapctl init` also installs a git pre-commit hook running `lapctl scan --staged` so secrets don't slip into a commit.
+
+## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Success, no changes pending, no drift, healthy doctor, or clean scan |
-| `1` | Error, failed resource during apply, or secret found by `lapctl scan` |
-| `2` | Changes pending (`plan`), drift (`status` / `fingerprint --diff`), missing secret (`secrets check`), or failed prerequisite (`doctor`) |
+| `0` | Clean run: nothing pending, no drift, healthy doctor, or clean scan |
+| `1` | Hard error, failed resource during apply/upgrade, or secret found by `scan` |
+| `2` | Changes pending (`plan`), updates available (`upgrade --check`), drift (`status` / `fingerprint --diff`), missing secret (`secrets check`), or failed check (`doctor`) |
+
+## Docs
+
+- [Architecture overview](docs/architecture.md)
+- [Architecture Decision Records](docs/adr/README.md)
+- [Config JSON Schema](docs/schema.json) (regenerated with `lapctl schema`)
 
 ## Development
 
@@ -150,6 +164,7 @@ lapctl secrets check
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo audit
 ```
 
-All unit, snapshot, property, and integration tests run offline against a fake `CommandRunner` and temporary `HOME` directories without mutating the host machine.
+Every test runs offline against a fake `CommandRunner`, fake `HttpFetcher`, and temporary `HOME` directory. Running `cargo test` never touches your machine.
