@@ -109,3 +109,17 @@ All side effects sit behind three traits:
 - `HttpFetcher` (`UreqFetcher` in production, `FakeHttpFetcher` in tests)
 
 `UrlInstaller` also accepts a custom `applications_dir` so `.app` and `.dmg` tests never touch `/Applications`. Integration tests in `crates/lapctl-cli/tests/integration.rs` cover idempotency, two-machine fingerprint parity, canary secret leak scanning, auto-lock, upgrades, and `insta` CLI snapshots without network access or host mutations.
+
+## Automated semantic releases
+
+Pushes to `main` that modify code (`crates/`, `Cargo.toml`, `Cargo.lock`, or `scripts/bootstrap.sh`) run `.github/workflows/release.yml`. Non-code pushes (`docs/`, `README.md`, `.github/`, `LICENSE`) never trigger a release or bump a version.
+
+`scripts/next-version.py` reads Conventional Commits touching code paths since the last `vX.Y.Z` tag:
+
+- `feat!:` or `BREAKING CHANGE:` bumps **major**
+- `feat:` bumps **minor**
+- `fix:`, `perf:`, or `refactor:` bumps **patch**
+- `docs:`, `chore:`, `ci:`, `test:`, `style:`, or `build:` produces no release
+
+When a bump is needed, CI updates `Cargo.toml` and `Cargo.lock`, tags `vX.Y.Z`, runs `fmt` / `clippy` / `test`, builds the `aarch64-apple-darwin` release archive and `.sha256` file, and publishes a GitHub Release with generated notes.
+
