@@ -1090,11 +1090,12 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let fs = Arc::new(LocalFs::new(tmp.path()));
-        let ctx = Ctx::new(
+        let mut ctx = Ctx::new(
             tmp.path(),
             Arc::new(FakeCommandRunner::new()),
             Arc::clone(&fs) as _,
         );
+        ctx.platform = Platform::new(Platform::AARCH64_APPLE_DARWIN);
         let installer = UrlInstaller::new(fetcher);
 
         let locked = LockedPackage {
@@ -1276,11 +1277,12 @@ mod tests {
         fs.write(&apps_dir.join("Herdr.app/Contents/Info.plist"), plist_xml)
             .unwrap();
 
-        let ctx = Ctx::new(
+        let mut ctx = Ctx::new(
             tmp.path(),
             Arc::new(FakeCommandRunner::new()),
             Arc::clone(&fs) as _,
         );
+        ctx.platform = Platform::new(Platform::AARCH64_APPLE_DARWIN);
         let installer = Arc::new(UrlInstaller::with_applications_dir(
             Arc::new(FakeHttpFetcher::new()),
             &apps_dir,
