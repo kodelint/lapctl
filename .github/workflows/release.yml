@@ -19,6 +19,11 @@ on:
           - patch
           - minor
           - major
+      existing_tag:
+        description: "Optional existing tag to build and publish (for example v0.1.0)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -36,22 +41,34 @@ jobs:
       bump: ${{ steps.calc.outputs.bump }}
       version: ${{ steps.calc.outputs.version }}
       tag: ${{ steps.calc.outputs.tag }}
+      create_tag: ${{ steps.calc.outputs.create_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Determine release version
         id: calc
+        env:
+          EXISTING_TAG: ${{ inputs.existing_tag }}
+          FORCE_BUMP: ${{ inputs.bump || 'auto' }}
         run: |
-          FORCE_BUMP="${{ inputs.bump || 'auto' }}"
-          python3 scripts/next-version.py \
-            --force-bump "$FORCE_BUMP" \
-            --github-output "$GITHUB_OUTPUT"
+          if [[ -n "$EXISTING_TAG" ]]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "bump=existing-tag" >> "$GITHUB_OUTPUT"
+            echo "tag=${EXISTING_TAG}" >> "$GITHUB_OUTPUT"
+            echo "version=${EXISTING_TAG#v}" >> "$GITHUB_OUTPUT"
+            echo "create_tag=false" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/next-version.py \
+              --force-bump "$FORCE_BUMP" \
+              --github-output "$GITHUB_OUTPUT"
+            echo "create_tag=true" >> "$GITHUB_OUTPUT"
+          fi
 
   tag:
     name: Bump Cargo.toml and tag release
     needs: plan
-    if: needs.plan.outputs.should_release == 'true'
+    if: needs.plan.outputs.should_release == 'true' && needs.plan.outputs.create_tag == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -92,8 +109,8 @@ jobs:
   build-macos-arm64:
     name: Build and publish aarch64-apple-darwin
     needs: [plan, tag]
-    if: needs.plan.outputs.should_release == 'true' && needs.tag.result == 'success'
-    runs-on: macos-15
+    if: always() && needs.plan.outputs.should_release == 'true' && (needs.tag.result == 'success' || needs.tag.result == 'skipped')
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:
