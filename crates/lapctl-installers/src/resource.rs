@@ -100,6 +100,34 @@ impl PackageResource {
             dependencies,
         }
     }
+
+    fn plan_git_cargo(&self, observed: &ObservedResource) -> Option<PlannedAction> {
+        let locked_sha = self.locked.sha256.as_deref()?;
+        if observed
+            .content_hash
+            .as_deref()
+            .is_some_and(|obs| obs.starts_with(locked_sha))
+        {
+            return None;
+        }
+        let from = observed
+            .content_hash
+            .as_deref()
+            .map(|s| &s[..s.len().min(8)])
+            .or(observed.version.as_deref())
+            .unwrap_or("unknown");
+        Some(PlannedAction {
+            id: self.locked.id.clone(),
+            kind: ResourceKind::Package,
+            action: ActionKind::Update,
+            summary: format!("{from} -> {locked_sha}"),
+            detail: None,
+            remediation: None,
+            destructive: false,
+            needs_sudo: self.locked.needs_sudo,
+            dependencies: self.dependencies.clone(),
+        })
+    }
 }
 
 impl Resource for PackageResource {
@@ -186,8 +214,14 @@ impl Resource for PackageResource {
         }
 
         // Compare versions for brew, cargo, uv, go.
-        if self.locked.git.is_some() && self.locked.version == "git" {
-            return Ok(None);
+        // For git-based Cargo crates, compare the locked commit SHA when available.
+        if self.locked.git.is_some() {
+            if self.locked.sha256.is_some() {
+                return Ok(self.plan_git_cargo(observed));
+            }
+            if self.locked.version == "git" {
+                return Ok(None);
+            }
         }
         let obs_ver = observed.version.as_deref().unwrap_or("");
         if !obs_ver.is_empty() && obs_ver != self.locked.version {
