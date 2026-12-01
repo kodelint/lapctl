@@ -240,9 +240,13 @@ impl Resource for PackageResource {
         Ok(None)
     }
 
-    fn apply(&self, _action: &PlannedAction, ctx: &Ctx) -> CoreResult<ApplyOutcome> {
+    fn apply(&self, action: &PlannedAction, ctx: &Ctx) -> CoreResult<ApplyOutcome> {
         self.installer.preflight(ctx)?;
-        self.installer.install(&self.locked, ctx)?;
+        if action.action == ActionKind::Update {
+            self.installer.upgrade(&self.locked, ctx)?;
+        } else {
+            self.installer.install(&self.locked, ctx)?;
+        }
         Ok(ApplyOutcome {
             id: self.locked.id.clone(),
             changed: true,

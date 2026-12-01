@@ -3,6 +3,7 @@
 pub mod assemble;
 pub mod commands;
 pub mod output;
+pub mod upgrade;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -129,6 +130,25 @@ pub enum Commands {
         /// Fail on Homebrew version drift instead of warning.
         #[arg(long)]
         strict: bool,
+    },
+
+    /// Check upstream registries for new versions and upgrade selected packages.
+    #[command(
+        after_help = "Examples:\n  lapctl upgrade --check\n  lapctl upgrade --only cargo --check\n  lapctl upgrade --only brew\n  lapctl upgrade --skip 'pkg:brew:*' --yes"
+    )]
+    Upgrade {
+        /// Check for newer releases without modifying `lapctl.lock` or installing anything.
+        #[arg(long)]
+        check: bool,
+        /// Skip confirmation prompts.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Limit to resource IDs, installer names (`brew,cargo,go,uv,url`), or globs (`'pkg:cargo:*'`).
+        #[arg(long = "only", value_delimiter = ',')]
+        only: Vec<String>,
+        /// Exclude resource IDs, installer names, or globs (`'pkg:brew:*'`).
+        #[arg(long = "skip", value_delimiter = ',')]
+        skip: Vec<String>,
     },
 
     /// Report drift against `lapctl.lock` and resolve locally edited files.
@@ -284,6 +304,8 @@ pub struct RuntimeDeps {
     pub runner: Arc<dyn CommandRunner>,
     /// Filesystem backend rooted at active `HOME`.
     pub fs: Arc<dyn Fs>,
+    /// Optional HTTP fetcher override (defaults to `UreqFetcher` when `None`).
+    pub http_fetcher: Option<Arc<dyn lapctl_installers::HttpFetcher>>,
     /// Target platform triple.
     pub platform: Platform,
     /// Whether stdout is attached to an interactive terminal.
@@ -299,6 +321,7 @@ impl RuntimeDeps {
         Ok(Self {
             runner: Arc::new(SystemCommandRunner),
             fs,
+            http_fetcher: None,
             platform: Platform::current(),
             stdout_is_tty: std::io::stdout().is_terminal(),
             stdin_is_tty: std::io::stdin().is_terminal(),
@@ -481,6 +504,24 @@ pub fn execute(
                 skip,
                 locked: *locked,
                 strict: *strict,
+            },
+            style,
+            out,
+            err_out,
+        ),
+        Commands::Upgrade {
+            check,
+            yes,
+            only,
+            skip,
+        } => upgrade::cmd_upgrade(
+            cli,
+            deps,
+            upgrade::UpgradeOptions {
+                check: *check,
+                yes: *yes,
+                only,
+                skip,
             },
             style,
             out,

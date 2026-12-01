@@ -16,7 +16,7 @@ use lapctl_core::{
     ObservedPackage, ResourceId, ResourceKind, ResourceResult, diff_fingerprints,
 };
 use lapctl_files::capture_path;
-use lapctl_installers::default_installers;
+use lapctl_installers::{default_installers, default_installers_with_fetcher};
 use lapctl_lock::{Lockfile, UpgradeMode, missing_or_stale_packages, resolve_lockfile};
 use lapctl_secrets::{
     SecretStore, build_deny_list, install_pre_commit_hook, parse_secrets_str, scan_repo,
@@ -37,7 +37,7 @@ use crate::{
     resolve_repo_dir,
 };
 
-fn load_repo_config(cli: &Cli, deps: &RuntimeDeps) -> anyhow::Result<LoadedConfig> {
+pub(crate) fn load_repo_config(cli: &Cli, deps: &RuntimeDeps) -> anyhow::Result<LoadedConfig> {
     let repo = resolve_repo_dir(cli, deps.fs.as_ref());
     let hostname = std::env::var("HOSTNAME").ok();
     let cfg = load_config(
@@ -58,10 +58,17 @@ fn load_github_token(cfg: &LoadedConfig, deps: &RuntimeDeps) -> Option<SecretStr
         .and_then(|s| s.get("GITHUB_TOKEN"))
 }
 
-fn build_installers(
+pub(crate) fn build_installers(
     cfg: &LoadedConfig,
     deps: &RuntimeDeps,
 ) -> BTreeMap<InstallerKind, Arc<dyn Installer>> {
+    if let Some(fetcher) = &deps.http_fetcher {
+        return default_installers_with_fetcher(
+            Arc::clone(&deps.runner),
+            cfg.toolchains.go.clone(),
+            Arc::clone(fetcher),
+        );
+    }
     let token = load_github_token(cfg, deps);
     default_installers(Arc::clone(&deps.runner), cfg.toolchains.go.clone(), token)
 }
@@ -184,7 +191,7 @@ fn write_if_missing(deps: &RuntimeDeps, path: &Path, content: &str) -> anyhow::R
 }
 
 /// Warn on stderr when the same package name is declared under multiple installers.
-fn warn_duplicate_packages(cfg: &LoadedConfig, err_out: &mut dyn Write, as_json: bool) {
+pub(crate) fn warn_duplicate_packages(cfg: &LoadedConfig, err_out: &mut dyn Write, as_json: bool) {
     if as_json {
         return;
     }

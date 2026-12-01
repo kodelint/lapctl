@@ -1,29 +1,79 @@
 //! Go binary installer (`GOBIN=~/.local/bin go install <module>@<version>`) observing embedded
 //! build info via `go version -m`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use lapctl_core::{
     CommandSpec, CoreError, CoreResult, Ctx, Installer, InstallerKind, LockedPackage,
     ObservedPackage, PackageSpec, Platform, ResourceId,
 };
+use serde::Deserialize;
+
+use crate::url::{HttpFetcher, UreqFetcher};
 
 /// Package installer backed by `go install` with pinned `GOTOOLCHAIN`.
-#[derive(Debug, Default)]
 pub struct GoInstaller {
     toolchain: Option<String>,
+    fetcher: Arc<dyn HttpFetcher>,
+}
+
+impl std::fmt::Debug for GoInstaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GoInstaller")
+            .field("toolchain", &self.toolchain)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for GoInstaller {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GoInstaller {
     /// Create a [`GoInstaller`] without an explicit `GOTOOLCHAIN` override.
     pub fn new() -> Self {
-        Self { toolchain: None }
+        Self {
+            toolchain: None,
+            fetcher: Arc::new(UreqFetcher::new(None)),
+        }
     }
 
     /// Create a [`GoInstaller`] pinned to a specific Go toolchain version (for example `"1.25.4"`).
     pub fn with_toolchain(toolchain: Option<String>) -> Self {
-        Self { toolchain }
+        Self {
+            toolchain,
+            fetcher: Arc::new(UreqFetcher::new(None)),
+        }
     }
+
+    /// Create a [`GoInstaller`] with explicit toolchain and HTTP fetcher.
+    pub fn with_deps(toolchain: Option<String>, fetcher: Arc<dyn HttpFetcher>) -> Self {
+        Self { toolchain, fetcher }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GoProxyLatest {
+    #[serde(rename = "Version")]
+    version: String,
+}
+
+/// Escape uppercase letters per Go module proxy protocol (`A` -> `!a`).
+fn escape_go_module_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('!');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Parsed module metadata extracted from `go version -m <binary>`.
@@ -109,12 +159,11 @@ impl Installer for GoInstaller {
             CoreError::InvalidConfig(format!("go package `{}` requires `module`", spec.name))
         })?;
         let version = match spec.version.as_deref() {
-            Some("latest") | None => {
-                return Err(CoreError::InvalidConfig(format!(
-                    "go package `{}` must pin an explicit module version (for example `v2.6.0`)",
-                    spec.name
-                )));
-            }
+            Some("latest") | None => self.latest_version(spec, platform)?.ok_or_else(|| {
+                CoreError::Network(format!(
+                    "could not resolve latest Go module version for `{module}`"
+                ))
+            })?,
             Some(v) => v.to_string(),
         };
 
@@ -136,6 +185,55 @@ impl Installer for GoInstaller {
             bin: spec.bin.clone(),
             needs_sudo: false,
         })
+    }
+
+    fn latest_version(
+        &self,
+        spec: &PackageSpec,
+        _platform: &Platform,
+    ) -> CoreResult<Option<String>> {
+        let Some(module) = spec.module.as_deref() else {
+            return Ok(None);
+        };
+        // Walk up sub-packages (for example `.../cmd/tool`) until the module root responds.
+        let mut candidate = module.trim_end_matches('/');
+        loop {
+            let escaped = escape_go_module_path(candidate);
+            let url = format!("https://proxy.golang.org/{escaped}/@latest");
+            if let Ok(bytes) = self.fetcher.get_bytes(&url)
+                && let Ok(parsed) = serde_json::from_slice::<GoProxyLatest>(&bytes)
+                && !parsed.version.is_empty()
+            {
+                return Ok(Some(parsed.version));
+            }
+            match candidate.rsplit_once('/') {
+                Some((parent, _)) if parent.contains('/') => candidate = parent,
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    fn latest_versions_batch(
+        &self,
+        specs: &[&PackageSpec],
+        platform: &Platform,
+    ) -> CoreResult<BTreeMap<ResourceId, String>> {
+        let results: Vec<(ResourceId, Option<String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = specs
+                .iter()
+                .map(|spec| {
+                    scope.spawn(move || {
+                        let ver = self.latest_version(spec, platform).ok().flatten();
+                        (spec.resource_id(), ver)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        Ok(results
+            .into_iter()
+            .filter_map(|(id, ver)| ver.map(|v| (id, v)))
+            .collect())
     }
 
     fn observe(&self, ctx: &Ctx) -> CoreResult<Vec<ObservedPackage>> {
@@ -268,6 +366,38 @@ mod tests {
         assert_eq!(
             install_cmd.env.get("GOTOOLCHAIN").map(String::as_str),
             Some("go1.25.4")
+        );
+    }
+
+    #[test]
+    fn latest_version_walks_up_subpackage_and_escapes_uppercase() {
+        let fetcher = Arc::new(crate::FakeHttpFetcher::new());
+        fetcher.register(
+            "https://proxy.golang.org/github.com/!example/tool/@latest",
+            br#"{"Version":"v1.4.0"}"#.to_vec(),
+        );
+        let installer = GoInstaller::with_deps(None, fetcher);
+        let spec = PackageSpec {
+            name: "tool".into(),
+            installer: InstallerKind::Go,
+            version: None,
+            cask: false,
+            tap: None,
+            features: vec![],
+            git: None,
+            branch: None,
+            module: Some("github.com/Example/tool/cmd/tool".into()),
+            python: None,
+            url: None,
+            github: None,
+            asset: None,
+            bin: None,
+            sha256: None,
+        };
+        let platform = Platform::new(Platform::AARCH64_APPLE_DARWIN);
+        assert_eq!(
+            installer.latest_version(&spec, &platform).unwrap(),
+            Some("v1.4.0".into())
         );
     }
 }

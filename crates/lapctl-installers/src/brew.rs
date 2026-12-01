@@ -319,6 +319,88 @@ impl Installer for BrewInstaller {
         Ok(resolved)
     }
 
+    fn latest_version(
+        &self,
+        spec: &PackageSpec,
+        _platform: &Platform,
+    ) -> CoreResult<Option<String>> {
+        if self.runner.which("brew").is_none() {
+            return Ok(None);
+        }
+        let mut cmd = CommandSpec::new("brew")
+            .args(["info", "--json=v2"])
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1");
+        if spec.cask {
+            cmd = cmd.arg("--cask");
+        } else {
+            cmd = cmd.arg("--formula");
+        }
+        cmd = cmd.arg(&spec.name);
+        let out = self.runner.run(&cmd)?;
+        if !out.success() {
+            return Ok(None);
+        }
+        let parsed = parse_brew_info_json(&out.stdout_str())?;
+        Ok(parsed
+            .into_iter()
+            .find(|p| p.name == spec.name)
+            .and_then(|p| p.version))
+    }
+
+    fn latest_versions_batch(
+        &self,
+        specs: &[&PackageSpec],
+        _platform: &Platform,
+    ) -> CoreResult<std::collections::BTreeMap<ResourceId, String>> {
+        let mut out_map = std::collections::BTreeMap::new();
+        if self.runner.which("brew").is_none() || specs.is_empty() {
+            return Ok(out_map);
+        }
+
+        let mut by_key: std::collections::BTreeMap<(bool, String), String> =
+            std::collections::BTreeMap::new();
+        let formulae: Vec<&str> = specs
+            .iter()
+            .filter(|s| !s.cask)
+            .map(|s| s.name.as_str())
+            .collect();
+        let casks: Vec<&str> = specs
+            .iter()
+            .filter(|s| s.cask)
+            .map(|s| s.name.as_str())
+            .collect();
+
+        for (is_cask, names) in [(false, formulae), (true, casks)] {
+            if names.is_empty() {
+                continue;
+            }
+            let flag = if is_cask { "--cask" } else { "--formula" };
+            let mut cmd = CommandSpec::new("brew")
+                .args(["info", "--json=v2", flag])
+                .env("HOMEBREW_NO_AUTO_UPDATE", "1");
+            for name in &names {
+                cmd = cmd.arg(*name);
+            }
+            if let Ok(out) = self.runner.run(&cmd)
+                && out.success()
+                && let Ok(parsed) = parse_brew_info_json(&out.stdout_str())
+            {
+                for item in parsed {
+                    if let Some(ver) = item.version {
+                        by_key.insert((is_cask, item.name), ver);
+                    }
+                }
+            }
+        }
+
+        for spec in specs {
+            if let Some(ver) = by_key.get(&(spec.cask, spec.name.clone())) {
+                out_map.insert(spec.resource_id(), ver.clone());
+            }
+        }
+        Ok(out_map)
+    }
+
     fn observe(&self, ctx: &Ctx) -> CoreResult<Vec<ObservedPackage>> {
         if ctx.runner.which("brew").is_none() {
             return Ok(Vec::new());
@@ -377,6 +459,32 @@ impl Installer for BrewInstaller {
             )));
         }
 
+        Err(CoreError::CommandFailed {
+            program: cmd.program,
+            code: out.status_code,
+            stderr,
+        })
+    }
+
+    fn upgrade(&self, pkg: &LockedPackage, ctx: &Ctx) -> CoreResult<()> {
+        let guard = self.write_lock.lock();
+        let cmd = if pkg.cask {
+            brew_cmd(&["upgrade", "--cask", &pkg.name])
+        } else {
+            brew_cmd(&["upgrade", &pkg.name])
+        };
+        let out = ctx.runner.run(&cmd)?;
+        if out.success() {
+            return Ok(());
+        }
+        let stderr = out.stderr_str();
+        if stderr.contains("already installed") {
+            return Ok(());
+        }
+        if stderr.contains("not installed") {
+            drop(guard);
+            return self.install(pkg, ctx);
+        }
         Err(CoreError::CommandFailed {
             program: cmd.program,
             code: out.status_code,

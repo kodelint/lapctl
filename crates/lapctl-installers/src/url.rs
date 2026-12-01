@@ -742,6 +742,50 @@ impl Installer for UrlInstaller {
         })
     }
 
+    fn latest_version(
+        &self,
+        spec: &PackageSpec,
+        _platform: &Platform,
+    ) -> CoreResult<Option<String>> {
+        let Some(repo) = &spec.github else {
+            return Ok(None);
+        };
+        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let body = self.fetcher.get_bytes(&api_url)?;
+        let release: GithubRelease = serde_json::from_slice(&body).map_err(|e| {
+            CoreError::Network(format!("invalid GitHub release JSON from {api_url}: {e}"))
+        })?;
+        let clean_ver = release
+            .tag_name
+            .strip_prefix('v')
+            .unwrap_or(&release.tag_name)
+            .to_string();
+        Ok(Some(clean_ver))
+    }
+
+    fn latest_versions_batch(
+        &self,
+        specs: &[&PackageSpec],
+        platform: &Platform,
+    ) -> CoreResult<BTreeMap<ResourceId, String>> {
+        let results: Vec<(ResourceId, Option<String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = specs
+                .iter()
+                .map(|spec| {
+                    scope.spawn(move || {
+                        let ver = self.latest_version(spec, platform).ok().flatten();
+                        (spec.resource_id(), ver)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        Ok(results
+            .into_iter()
+            .filter_map(|(id, ver)| ver.map(|v| (id, v)))
+            .collect())
+    }
+
     fn observe(&self, ctx: &Ctx) -> CoreResult<Vec<ObservedPackage>> {
         let mut out = Vec::new();
         let receipts_dir = ctx.state_dir.join("url-receipts");

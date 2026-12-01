@@ -205,11 +205,42 @@ pub trait Installer: Send + Sync {
         specs.iter().map(|s| self.resolve(s, platform)).collect()
     }
 
+    /// Query upstream for the latest available version of `spec` without downloading large
+    /// artifacts (used by `lapctl upgrade --check` and floating version resolution).
+    fn latest_version(
+        &self,
+        spec: &PackageSpec,
+        platform: &Platform,
+    ) -> CoreResult<Option<String>> {
+        let _ = (spec, platform);
+        Ok(None)
+    }
+
+    /// Batch version of [`Installer::latest_version`] returning a map of `ResourceId -> version`.
+    fn latest_versions_batch(
+        &self,
+        specs: &[&PackageSpec],
+        platform: &Platform,
+    ) -> CoreResult<std::collections::BTreeMap<ResourceId, String>> {
+        let mut out = std::collections::BTreeMap::new();
+        for spec in specs {
+            if let Some(ver) = self.latest_version(spec, platform)? {
+                out.insert(spec.resource_id(), ver);
+            }
+        }
+        Ok(out)
+    }
+
     /// Perform one batched observation of all packages managed by this backend.
     fn observe(&self, ctx: &Ctx) -> CoreResult<Vec<ObservedPackage>>;
 
-    /// Install or upgrade a locked package.
+    /// Install a locked package.
     fn install(&self, pkg: &LockedPackage, ctx: &Ctx) -> CoreResult<()>;
+
+    /// Upgrade an already-installed package to `pkg` (defaults to [`Installer::install`]).
+    fn upgrade(&self, pkg: &LockedPackage, ctx: &Ctx) -> CoreResult<()> {
+        self.install(pkg, ctx)
+    }
 
     /// Uninstall an observed package during `lapctl prune`.
     fn uninstall(&self, pkg: &ObservedPackage, ctx: &Ctx) -> CoreResult<()>;

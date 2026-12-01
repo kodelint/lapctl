@@ -278,6 +278,7 @@ fn make_deps(home: &Path, runner: Arc<FakeCommandRunner>, tty: bool) -> RuntimeD
     RuntimeDeps {
         runner,
         fs: Arc::new(LocalFs::new(home)),
+        http_fetcher: None,
         platform: Platform::new(Platform::AARCH64_APPLE_DARWIN),
         stdout_is_tty: tty,
         stdin_is_tty: tty,
@@ -778,6 +779,120 @@ packages:
         dup_err.contains("declared under multiple installers"),
         "dup_err: {dup_err}"
     );
+}
+
+#[test]
+fn upgrade_check_filters_and_executes_across_installers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("devbox");
+    let runner = make_stateful_fake_runner(tmp.path());
+    runner.on_exact("brew", &["update"], CommandOutput::ok(""));
+    runner.on_prefix("brew", &["upgrade"], CommandOutput::ok(""));
+
+    let fetcher = Arc::new(lapctl_installers::FakeHttpFetcher::new());
+    fetcher.register(
+        "https://crates.io/api/v1/crates/bat",
+        br#"{"crate":{"max_stable_version":"0.27.0"}}"#.to_vec(),
+    );
+    fetcher.register(
+        "https://pypi.org/pypi/ruff/json",
+        br#"{"info":{"version":"0.9.5"}}"#.to_vec(),
+    );
+
+    let deps = RuntimeDeps {
+        runner: Arc::clone(&runner) as _,
+        fs: Arc::new(LocalFs::new(tmp.path())),
+        http_fetcher: Some(fetcher),
+        platform: Platform::new(Platform::AARCH64_APPLE_DARWIN),
+        stdout_is_tty: false,
+        stdin_is_tty: false,
+    };
+
+    deps.fs
+        .write(
+            &repo.join("lapctl.yaml"),
+            b"version: 1\ndefault_profile: base\nprofiles:\n  base: {}\n",
+        )
+        .unwrap();
+    deps.fs
+        .write(
+            &repo.join("packages.yaml"),
+            br#"
+toolchains: {}
+packages:
+  - { name: jq, installer: brew }
+  - { name: bat, installer: cargo }
+  - { name: ruff, installer: uv, version: "0.8.4" }
+"#,
+        )
+        .unwrap();
+
+    // Simulate older bat (0.26.1) already installed in ~/.cargo/.crates2.json.
+    deps.fs
+        .write(
+            &tmp.path().join(".cargo/.crates2.json"),
+            br#"{"installs":{"bat 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)":{}}}"#,
+        )
+        .unwrap();
+
+    // 1. `upgrade --check` lists all outdated packages and marks pinned `ruff` as pinned.
+    let (code, check_out, err) = run_cmd(
+        &["--repo", repo.to_str().unwrap(), "upgrade", "--check"],
+        &deps,
+    );
+    assert_eq!(code, EXIT_CHANGES_OR_DRIFT, "err: {err}\nout: {check_out}");
+    assert!(check_out.contains("pkg:cargo:bat"), "out: {check_out}");
+    assert!(check_out.contains("0.27.0"), "out: {check_out}");
+    assert!(check_out.contains("pkg:uv:ruff"), "out: {check_out}");
+    assert!(check_out.contains("pinned in config"), "out: {check_out}");
+    assert!(!deps.fs.exists(&repo.join("lapctl.lock")));
+
+    // 2. `--only cargo --check` limits check strictly to Cargo.
+    let (code, cargo_out, _) = run_cmd(
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "upgrade",
+            "--only",
+            "cargo",
+            "--check",
+        ],
+        &deps,
+    );
+    assert_eq!(code, EXIT_CHANGES_OR_DRIFT);
+    assert!(cargo_out.contains("pkg:cargo:bat"));
+    assert!(!cargo_out.contains("pkg:uv:ruff"));
+
+    // 3. `upgrade --only cargo --yes` upgrades bat and saves lapctl.lock.
+    let (code, up_out, up_err) = run_cmd(
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "upgrade",
+            "--only",
+            "cargo",
+            "--yes",
+        ],
+        &deps,
+    );
+    assert_eq!(code, EXIT_OK, "err: {up_err}\nout: {up_out}");
+    assert!(up_out.contains("pkg:cargo:bat"));
+    assert!(deps.fs.exists(&repo.join("lapctl.lock")));
+
+    // 4. Subsequent `upgrade --only cargo --check` reports up to date (exit 0).
+    let (code, done_out, _) = run_cmd(
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "upgrade",
+            "--only",
+            "cargo",
+            "--check",
+        ],
+        &deps,
+    );
+    assert_eq!(code, EXIT_OK, "done_out: {done_out}");
+    assert!(done_out.contains("up to date"));
 }
 
 fn normalize_duration(text: &str) -> String {

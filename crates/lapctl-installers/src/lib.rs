@@ -31,20 +31,36 @@ pub fn default_installers(
     go_toolchain: Option<String>,
     github_token: Option<SecretString>,
 ) -> BTreeMap<InstallerKind, Arc<dyn Installer>> {
+    let fetcher: Arc<dyn HttpFetcher> = Arc::new(UreqFetcher::new(github_token));
+    default_installers_with_fetcher(runner, go_toolchain, fetcher)
+}
+
+/// Build the five installers with an explicit [`HttpFetcher`] (supports offline tests).
+pub fn default_installers_with_fetcher(
+    runner: Arc<dyn CommandRunner>,
+    go_toolchain: Option<String>,
+    fetcher: Arc<dyn HttpFetcher>,
+) -> BTreeMap<InstallerKind, Arc<dyn Installer>> {
     let mut map: BTreeMap<InstallerKind, Arc<dyn Installer>> = BTreeMap::new();
-    map.insert(InstallerKind::Cargo, Arc::new(CargoInstaller::new()));
+    map.insert(
+        InstallerKind::Cargo,
+        Arc::new(CargoInstaller::with_deps(
+            Arc::clone(&runner),
+            Arc::clone(&fetcher),
+        )),
+    );
     map.insert(
         InstallerKind::Brew,
         Arc::new(BrewInstaller::with_runner(runner)),
     );
-    map.insert(InstallerKind::Uv, Arc::new(UvInstaller::new()));
+    map.insert(
+        InstallerKind::Uv,
+        Arc::new(UvInstaller::with_fetcher(Arc::clone(&fetcher))),
+    );
     map.insert(
         InstallerKind::Go,
-        Arc::new(GoInstaller::with_toolchain(go_toolchain)),
+        Arc::new(GoInstaller::with_deps(go_toolchain, Arc::clone(&fetcher))),
     );
-    map.insert(
-        InstallerKind::Url,
-        Arc::new(UrlInstaller::new(Arc::new(UreqFetcher::new(github_token)))),
-    );
+    map.insert(InstallerKind::Url, Arc::new(UrlInstaller::new(fetcher)));
     map
 }
