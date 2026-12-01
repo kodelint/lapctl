@@ -110,7 +110,7 @@ jobs:
     name: Build and publish aarch64-apple-darwin
     needs: [plan, tag]
     if: always() && needs.plan.outputs.should_release == 'true' && (needs.tag.result == 'success' || needs.tag.result == 'skipped')
-    runs-on: macos-26
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:
@@ -125,8 +125,11 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
-      - name: Build release binary
-        run: cargo build --release --locked --target aarch64-apple-darwin -p lapctl-cli
+      - name: Build release binary for Apple Silicon
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin -p lapctl-cli
+          file target/aarch64-apple-darwin/release/lapctl
+          file target/aarch64-apple-darwin/release/lapctl | grep -q "arm64"
       - name: Package archive and checksum
         run: |
           mkdir -p dist

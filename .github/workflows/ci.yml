@@ -11,7 +11,7 @@ env:
 jobs:
   check:
     name: Format, Clippy, and Tests
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
