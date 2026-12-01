@@ -571,6 +571,7 @@ fn run_apply_with_streaming(
         ApplyEvent::Finished { result, .. } => {
             if let Some(pb) = active_spinner.take() {
                 pb.finish_and_clear();
+                let _ = std::io::stderr().flush();
             }
             if !as_json {
                 let _ = write_apply_result_line(out, result, &style);

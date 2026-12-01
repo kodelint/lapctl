@@ -15,9 +15,7 @@ use lapctl_state::StateFile;
 use serde::Serialize;
 
 use crate::commands::{build_installers, load_repo_config, warn_duplicate_packages};
-use crate::output::{
-    RenderStyle, write_apply_report, write_apply_result_line, write_apply_summary,
-};
+use crate::output::{RenderStyle, write_apply_report, write_apply_result_line};
 use crate::{Cli, EXIT_CHANGES_OR_DRIFT, EXIT_ERROR, EXIT_OK, RuntimeDeps, build_ctx};
 
 /// Options for `lapctl upgrade`.
@@ -103,7 +101,7 @@ pub fn cmd_upgrade(
         write_upgrade_list(err_out, style, &candidates, selected.len(), false)?;
     }
 
-    if !opts.yes && !confirm_upgrade(deps, out)? {
+    if !opts.yes && !confirm_upgrade(deps, actionable.len(), pinned_count, out)? {
         return Ok(EXIT_OK);
     }
 
@@ -132,7 +130,13 @@ pub fn cmd_upgrade(
     if cli.json {
         write_apply_report(out, &report, &style, true)?;
     } else {
-        write_apply_summary(out, &report)?;
+        writeln!(
+            out,
+            "\nUpgrade complete: {} succeeded, {} skipped, {} failed.",
+            report.succeeded(),
+            report.skipped(),
+            report.failed()
+        )?;
     }
 
     if report.has_failures() {
@@ -322,6 +326,7 @@ fn execute_upgrades(
 
         if let Some(pb) = spinner {
             pb.finish_and_clear();
+            let _ = std::io::stderr().flush();
         }
 
         let res_entry = match result {
@@ -520,12 +525,22 @@ fn write_upgrade_list(
     Ok(())
 }
 
-fn confirm_upgrade(deps: &RuntimeDeps, out: &mut dyn Write) -> anyhow::Result<bool> {
+fn confirm_upgrade(
+    deps: &RuntimeDeps,
+    actionable_count: usize,
+    pinned_count: usize,
+    out: &mut dyn Write,
+) -> anyhow::Result<bool> {
     if !deps.stdin_is_tty || !deps.stdout_is_tty {
         bail!("refusing to prompt without an interactive TTY; pass `--yes` to upgrade");
     }
+    let prompt = if pinned_count > 0 {
+        format!("Upgrade {actionable_count} package(s) ({pinned_count} pinned in config)?")
+    } else {
+        format!("Upgrade {actionable_count} package(s)?")
+    };
     let confirmed = dialoguer::Confirm::new()
-        .with_prompt("Execute these upgrades?")
+        .with_prompt(prompt)
         .default(false)
         .interact()?;
     if !confirmed {
