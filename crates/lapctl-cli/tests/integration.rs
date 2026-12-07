@@ -791,8 +791,8 @@ fn upgrade_check_filters_and_executes_across_installers() {
 
     let fetcher = Arc::new(lapctl_installers::FakeHttpFetcher::new());
     fetcher.register(
-        "https://crates.io/api/v1/crates/bat",
-        br#"{"crate":{"max_stable_version":"0.27.0"}}"#.to_vec(),
+        "https://index.crates.io/3/b/bat",
+        br#"{"name":"bat","vers":"0.27.0","yanked":false}"#.to_vec(),
     );
     fetcher.register(
         "https://pypi.org/pypi/ruff/json",

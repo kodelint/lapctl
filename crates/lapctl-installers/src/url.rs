@@ -453,6 +453,21 @@ pub fn detect_app_bundle_in_zip(
     }
 }
 
+fn choose_app_backup_path(ctx: &Ctx, apps_dir: &Path, app_name: &str) -> PathBuf {
+    let default = apps_dir.join(format!(".{app_name}.lapctl-old"));
+    if !ctx.fs.exists(&default) || ctx.fs.remove_dir_all(&default).is_ok() {
+        return default;
+    }
+    let pid = std::process::id();
+    for attempt in 0..16u32 {
+        let candidate = apps_dir.join(format!(".{app_name}.lapctl-old-{pid}-{attempt}"));
+        if !ctx.fs.exists(&candidate) {
+            return candidate;
+        }
+    }
+    default
+}
+
 /// Atomically install or upgrade a macOS `.app` bundle into `<apps_dir>/<app_name>`.
 ///
 /// Moves any existing bundle aside before copying with `ditto` so upgrades never nest
@@ -464,13 +479,10 @@ fn replace_app_bundle(
     app_name: &str,
 ) -> CoreResult<PathBuf> {
     let app_dest = apps_dir.join(app_name);
-    let backup_dest = apps_dir.join(format!(".{app_name}.lapctl-old"));
+    let backup_dest = choose_app_backup_path(ctx, apps_dir, app_name);
     let had_existing = ctx.fs.exists(&app_dest);
 
     if had_existing {
-        if ctx.fs.exists(&backup_dest) {
-            let _ = ctx.fs.remove_dir_all(&backup_dest);
-        }
         ctx.fs.rename(&app_dest, &backup_dest)?;
     }
 

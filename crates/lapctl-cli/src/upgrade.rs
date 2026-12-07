@@ -310,7 +310,8 @@ fn execute_upgrades(
 
     for (idx, candidate) in actionable.iter().enumerate() {
         let pos = idx + 1;
-        let spinner = if show_spinner {
+        // URL upgrades draw their own MB/s download bar on stderr; avoid overlapping spinners.
+        let spinner = if show_spinner && candidate.installer != InstallerKind::Url {
             let pb = indicatif::ProgressBar::new_spinner();
             pb.set_message(format!(
                 "[{pos}/{total}] upgrading {} -> {}...",

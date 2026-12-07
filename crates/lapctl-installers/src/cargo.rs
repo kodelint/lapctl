@@ -45,6 +45,67 @@ impl CargoInstaller {
 }
 
 #[derive(Debug, Deserialize)]
+struct SparseIndexEntry {
+    vers: String,
+    #[serde(default)]
+    yanked: bool,
+}
+
+/// Build the official Cargo sparse index URL for `name` (`https://index.crates.io/...`).
+pub fn crates_sparse_index_url(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let prefix = match lower.len() {
+        1 => "1".to_string(),
+        2 => "2".to_string(),
+        3 => format!("3/{}", &lower[..1]),
+        _ => format!("{}/{}", &lower[..2], &lower[2..4]),
+    };
+    format!("https://index.crates.io/{prefix}/{lower}")
+}
+
+fn parse_stable_semver_tuple(ver: &str) -> Option<(u64, u64, u64)> {
+    // Reject pre-release or build-metadata versions when selecting latest stable.
+    if ver.contains('-') || ver.contains('+') {
+        return None;
+    }
+    let mut parts = ver.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Parse NDJSON lines from `index.crates.io` and return the highest non-yanked stable version.
+pub fn parse_sparse_index_latest(raw: &str) -> Option<String> {
+    let mut best_stable: Option<((u64, u64, u64), String)> = None;
+    let mut last_non_yanked: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<SparseIndexEntry>(trimmed) else {
+            continue;
+        };
+        if entry.yanked {
+            continue;
+        }
+        if let Some(tuple) = parse_stable_semver_tuple(&entry.vers)
+            && best_stable.as_ref().is_none_or(|(best, _)| tuple > *best)
+        {
+            best_stable = Some((tuple, entry.vers.clone()));
+        }
+        last_non_yanked = Some(entry.vers);
+    }
+
+    best_stable.map(|(_, v)| v).or(last_non_yanked)
+}
+
+#[derive(Debug, Deserialize)]
 struct CratesIoResponse {
     #[serde(rename = "crate")]
     krate: CratesIoCrate,
@@ -213,6 +274,16 @@ impl Installer for CargoInstaller {
                 .filter(|s| s.len() >= 8)
                 .map(|s| s[..8].to_string());
             return Ok(sha);
+        }
+
+        // Prefer the official Cargo sparse index so suggested versions always match what
+        // `cargo install` can resolve (including corporate proxy cooldown filters).
+        let index_url = crates_sparse_index_url(&spec.name);
+        if let Ok(bytes) = self.fetcher.get_bytes(&index_url)
+            && let Ok(raw) = std::str::from_utf8(&bytes)
+            && let Some(ver) = parse_sparse_index_latest(raw)
+        {
+            return Ok(Some(ver));
         }
 
         let url = format!("https://crates.io/api/v1/crates/{}", spec.name);
@@ -410,11 +481,30 @@ mod tests {
     }
 
     #[test]
-    fn latest_version_supports_crates_io_and_git_ls_remote() {
+    fn latest_version_supports_sparse_index_and_git_ls_remote() {
+        assert_eq!(
+            crates_sparse_index_url("bat"),
+            "https://index.crates.io/3/b/bat"
+        );
+        assert_eq!(
+            crates_sparse_index_url("dprint"),
+            "https://index.crates.io/dp/ri/dprint"
+        );
         let fetcher = Arc::new(crate::FakeHttpFetcher::new());
         fetcher.register(
-            "https://crates.io/api/v1/crates/bat",
-            br#"{"crate":{"max_stable_version":"0.27.0","max_version":"0.27.0"}}"#.to_vec(),
+            "https://index.crates.io/3/b/bat",
+            concat!(
+                r#"{"name":"bat","vers":"0.9.0","yanked":false}"#,
+                "\n",
+                r#"{"name":"bat","vers":"0.27.0","yanked":false}"#,
+                "\n",
+                r#"{"name":"bat","vers":"0.28.0-rc.1","yanked":false}"#,
+                "\n",
+                r#"{"name":"bat","vers":"0.28.0","yanked":true}"#,
+                "\n"
+            )
+            .as_bytes()
+            .to_vec(),
         );
         let runner = Arc::new(FakeCommandRunner::new().with_binary("git", "/usr/bin/git"));
         runner.on_exact(
