@@ -36,6 +36,14 @@
           "description": "Application name.",
           "type": "string"
         },
+        "os": {
+          "default": [],
+          "description": "Optional OS or target-triple filter (for example `[macos]` or `[linux]`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "plist": {
           "default": [],
           "description": "Managed macOS preference plist domains.",
@@ -73,6 +81,14 @@
         "bin": {
           "default": null,
           "description": "Optional binary name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "default": null,
+          "description": "Optional Git branch for Cargo.",
           "type": [
             "string",
             "null"
@@ -118,6 +134,14 @@
             "string",
             "null"
           ]
+        },
+        "os": {
+          "default": [],
+          "description": "Optional OS or target-triple filter (for example `[macos]` or `[linux]`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "package": {
           "default": null,
@@ -196,6 +220,14 @@
           "$ref": "#/$defs/FileMode",
           "default": "link",
           "description": "Delivery mode (`link`, `render`, or `copy`)."
+        },
+        "os": {
+          "default": [],
+          "description": "Optional OS or target-triple filter (for example `[macos]` or `[linux]`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "path": {
           "description": "Destination path on the laptop (for example `~/.zshrc`).",
@@ -296,6 +328,11 @@
           "type": "string"
         },
         {
+          "const": "apt",
+          "description": "Debian/Ubuntu packages installed via `apt-get`.",
+          "type": "string"
+        },
+        {
           "const": "uv",
           "description": "Python CLI tools installed via `uv tool install`.",
           "type": "string"
@@ -332,6 +369,14 @@
             "null"
           ]
         },
+        "branch": {
+          "default": null,
+          "description": "Optional Git branch for Cargo packages.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "cask": {
           "default": false,
           "description": "Install as a Homebrew cask when true.",
@@ -363,7 +408,7 @@
         },
         "installer": {
           "$ref": "#/$defs/InstallerKind",
-          "description": "Installer backend (`cargo`, `brew`, `uv`, `go`, `url`)."
+          "description": "Installer backend (`cargo`, `brew`, `apt`, `uv`, `go`, `url`)."
         },
         "module": {
           "default": null,
@@ -376,6 +421,14 @@
         "name": {
           "description": "Package or binary name.",
           "type": "string"
+        },
+        "os": {
+          "default": [],
+          "description": "Optional OS or target-triple filter (for example `[macos]` or `[linux]`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "python": {
           "default": null,
@@ -510,6 +563,14 @@
         "name": {
           "description": "Stable hook name (becomes resource ID `hook:<name>`).",
           "type": "string"
+        },
+        "os": {
+          "default": [],
+          "description": "Optional OS or target-triple filter (for example `[macos]` or `[linux]`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "unless": {
           "default": null,
@@ -713,6 +774,14 @@
           "default": "0600",
           "description": "Expected octal mode string (defaults to `\"0600\"`).",
           "type": "string"
+        },
+        "os": {
+          "default": [],
+          "description": "Optional OS or target-triple filter (for example `[macos]` or `[linux]`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "path": {
           "description": "Path to the secret file on the laptop (for example `~/.aws/credentials`).",

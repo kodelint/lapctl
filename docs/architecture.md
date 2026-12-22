@@ -5,7 +5,7 @@
 ## Execution flow
 
 ```text
-  YAML config (~/devbox)          Live machine (~, brew, cargo, /Applications)
+  YAML config (~/devbox)          Live machine (~, brew, apt, cargo, /Applications)
             |                                         |
             v                                         v
      [lapctl-config]                         [Resource::observe]
@@ -46,9 +46,9 @@ The repo is an 8-crate Cargo workspace with `unsafe_code = "deny"` and `clippy::
 | --- | --- |
 | `lapctl-core` | Core traits (`Resource`, `Installer`, `CommandRunner`, `Fs`), `Engine`, DAG topo sort, `Plan`, `ApplyReport`, and `MachineFingerprint`. Knows nothing about YAML, CLI args, or concrete package managers. |
 | `lapctl-config` | Strict YAML parsing (`serde-saphyr`), profile inheritance, extra `includes:` overlays, duplicate-installer checks, `miette` diagnostics with "did you mean?" hints, and JSON Schema export. |
-| `lapctl-lock` | `lapctl.lock` TOML model, platform-keyed lookups (`aarch64-apple-darwin`), stale/missing detection, and batched lock resolution. |
+| `lapctl-lock` | `lapctl.lock` TOML model, platform-keyed lookups (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), stale/missing detection, and batched lock resolution. |
 | `lapctl-state` | Local `state.json` tracking ownership and last-written hashes, orphan detection for `lapctl prune`, and timestamped file backups with secret deny-list checks. |
-| `lapctl-installers` | Five package backends (`brew`, `cargo`, `uv`, `go`, `url`), language toolchains (`rustup`, `go`, `uv python`), guarded hooks (`creates` / `unless`), and `BatchObserver`. |
+| `lapctl-installers` | Six package backends (`brew`, `apt`, `cargo`, `uv`, `go`, `url`), language toolchains (`rustup`, `go`, `uv python`), guarded hooks (`creates` / `unless`), and `BatchObserver`. |
 | `lapctl-files` | Dotfile management (`link`, `render` via MiniJinja, `copy`), `lapctl capture`, and macOS XML plist sync with noisy-key filtering. |
 | `lapctl-secrets` | Mode-`0600` local env file parser/writer, shell loader hook (`~/.zshrc`, `~/.bashrc`, `~/.bash_profile`), secret deny-list, and git pre-commit leak scanner. |
 | `lapctl-cli` | Clap CLI, subcommands (`init`, `plan`, `apply`, `upgrade`, `status`, `capture`, `secrets`, `prune`, `fingerprint`, `doctor`, `scan`, `lock`, `completions`, `schema`), streaming terminal UI, and JSON output. |
@@ -71,10 +71,11 @@ Day to day, you don't run `lapctl lock`:
 `lapctl upgrade` queries upstream registries in parallel:
 
 - **Homebrew**: `brew update` + two batched `brew info --json=v2` calls (formulae, casks), upgrades with `brew upgrade` / `brew upgrade --cask`.
-- **Cargo**: `crates.io` API for registry crates, `git ls-remote` + `.crates2.json` commit SHAs for `git:` crates (with `--force` on upgrade).
+- **APT (Debian/Ubuntu)**: `apt-cache policy` in one batched call, `dpkg-query` for installed state, `apt-mark showmanual` for `status --unmanaged`, and non-interactive `sudo apt-get install -y --only-upgrade`.
+- **Cargo**: `crates.io` sparse index for registry crates, `git ls-remote` + `.crates2.json` commit SHAs for `git:` crates (with `--force` on upgrade).
 - **Go**: `proxy.golang.org/<module>/@latest` (walking up sub-packages like `.../cmd/goimports` to find the module root).
 - **uv**: PyPI JSON API, upgrades with `uv tool install <pkg>==<ver> --force`.
-- **URL**: GitHub `/releases/latest` metadata for `--check` (no large download until you actually upgrade), then SHA256 verification and atomic swap via `ditto` for `.app` / `.dmg` bundles.
+- **URL**: GitHub `/releases/latest` metadata for `--check` (no large download until you actually upgrade), SHA256 verification, atomic swap via `ditto` for macOS `.app`/`.dmg` bundles, `sudo apt-get install -y` for `.deb`, and `~/.local/bin` installs for raw binaries, archives, and `.AppImage`.
 
 `lapctl upgrade --check` is read-only. Actual upgrades write `lapctl.lock` only for packages that succeeded.
 
@@ -98,7 +99,7 @@ Secret values never enter git or `lapctl` logs:
 
 ## URL downloads and corporate proxies
 
-`UreqFetcher` uses `rustls-platform-verifier`, so TLS trusts the macOS system keychain automatically (including corporate MITM CAs). Downloads of 1 MB or more render a live `MB/s` progress bar on TTY stderr, verify SHA256 before extraction, strip `com.apple.quarantine`, and replace `.app` bundles atomically by moving the old bundle aside before running `ditto`.
+`UreqFetcher` uses `rustls-platform-verifier`, so TLS trusts the system certificate store on both macOS and Linux (including corporate MITM CAs). Downloads of 1 MB or more render a live `MB/s` progress bar on TTY stderr and verify SHA256 before extraction. On macOS, `lapctl` strips `com.apple.quarantine` and swaps `.app` bundles atomically via `ditto`; on Linux, `.deb` packages install via `sudo apt-get install -y` and `.AppImage` / archive binaries land in `~/.local/bin`.
 
 ## Offline testing strategy
 
@@ -121,5 +122,5 @@ Pushes to `main` that modify code (`crates/`, `Cargo.toml`, `Cargo.lock`, or `sc
 - `fix:`, `perf:`, or `refactor:` bumps **patch**
 - `docs:`, `chore:`, `ci:`, `test:`, `style:`, or `build:` produces no release
 
-When a bump is needed, CI updates `Cargo.toml` and `Cargo.lock`, tags `vX.Y.Z`, runs `fmt` / `clippy` / `test`, builds the `aarch64-apple-darwin` release archive and `.sha256` file, and publishes a GitHub Release with generated notes.
+When a bump is needed, CI updates `Cargo.toml` and `Cargo.lock`, tags `vX.Y.Z`, runs `fmt` / `clippy` / `test`, builds release archives and `.sha256` files for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`, and publishes one GitHub Release with generated notes.
 

@@ -26,7 +26,7 @@ pub const EXIT_CHANGES_OR_DRIFT: i32 = 2;
 #[command(
     name = "lapctl",
     version,
-    about = "Turn a git repository into a reproducible macOS developer laptop.",
+    about = "Turn a git repository into a reproducible macOS or Linux dev machine.",
     after_help = "Examples:\n  lapctl plan\n  lapctl apply\n  lapctl status\n  lapctl secrets check\n  lapctl fingerprint --json"
 )]
 pub struct Cli {

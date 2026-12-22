@@ -3,22 +3,22 @@
 [![CI](https://github.com/kodelint/lapctl/actions/workflows/ci.yml/badge.svg)](https://github.com/kodelint/lapctl/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/kodelint/lapctl?display_name=tag)](https://github.com/kodelint/lapctl/releases)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
-[![macOS Apple Silicon](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-black.svg)](https://github.com/kodelint/lapctl)
+[![Platforms: macOS & Linux](https://img.shields.io/badge/platform-macOS%20%26%20Linux-black.svg)](https://github.com/kodelint/lapctl)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-One Rust binary that builds a macOS (Apple Silicon) dev machine from a git repo.
+One Rust binary that builds a macOS or Linux dev machine from a git repo.
 
-Declare your toolchains, packages, dotfiles, app configs, and secrets requirements in YAML. Run `lapctl apply` on a new Mac and it installs everything, backs up anything it touches, and locks exact versions. Run it again and it does nothing.
+Declare your toolchains, packages, dotfiles, app configs, and secrets requirements in YAML. Run `lapctl apply` on a new Mac or Ubuntu box and it installs everything, backs up anything it touches, and locks exact versions. Run it again and it does nothing.
 
 ## Install
 
-On a fresh Mac:
+On a fresh macOS (Apple Silicon) or Linux (`x86_64` / `aarch64`) machine:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kodelint/lapctl/main/scripts/bootstrap.sh | sh
 ```
 
-That script installs Xcode Command Line Tools and Homebrew if they're missing, downloads the release binary with SHA256 verification, optionally clones your config repo (`LAPCTL_REPO_URL`), and runs `lapctl doctor` and `lapctl plan`.
+That script installs baseline prerequisites (Xcode Command Line Tools and Homebrew on macOS, or `curl`/`git`/`tar` via `apt-get` on Ubuntu/Debian), downloads the release binary with SHA256 verification, optionally clones your config repo (`LAPCTL_REPO_URL`), and runs `lapctl doctor` and `lapctl plan`.
 
 Or build from source (needs Rust 1.89+):
 
@@ -47,11 +47,11 @@ lapctl plan --skip 'pkg:brew:*'
 # 4. Review the plan, confirm, update lapctl.lock, and apply
 lapctl apply --repo ~/devbox
 
-# 5. Check for newer upstream releases across brew, cargo, go, uv, and GitHub
+# 5. Check for newer upstream releases across brew, apt, cargo, go, uv, and GitHub
 lapctl upgrade --check
 lapctl upgrade --only cargo,go
 
-# 6. Compare two Macs
+# 6. Compare two machines
 lapctl fingerprint --json > laptop-a.json
 lapctl fingerprint --diff laptop-a.json
 ```
@@ -86,7 +86,7 @@ Machine-local state stays outside the repo:
 
 ### Packages (`packages.yaml`)
 
-Leave `version:` out to let `lapctl.lock` manage the pin and allow `lapctl upgrade` to bump it. Add `version: "x.y.z"` on any entry you want frozen.
+Leave `version:` out to let `lapctl.lock` manage the pin and allow `lapctl upgrade` to bump it. Add `version: "x.y.z"` on any entry you want frozen. Use `os: [macos]` or `os: [linux]` when sharing one repo across both operating systems (`apt` packages are automatically skipped on macOS, and Homebrew casks and plists are skipped on Linux).
 
 ```yaml
 toolchains:
@@ -99,18 +99,21 @@ packages:
   - { name: starship, installer: cargo, git: "https://github.com/kodelint/starship", branch: enable_git_user }
   - { name: gopls, installer: go, module: golang.org/x/tools/gopls }
   - { name: ruff, installer: uv }
-  - { name: helix, installer: brew }
+  - { name: helix, installer: brew, os: [macos] }
+  - { name: ripgrep, installer: apt, os: [linux] }
   - { name: warp, installer: brew, cask: true }
   - name: jaq
     installer: url
     github: 01mf02/jaq
     asset: "jaq-{arch}-apple-darwin"
     bin: jaq
+    os: [macos]
 
 hooks:
   - name: helix-lldb-dap-symlink
     command: 'mkdir -p "$HOME/.local/bin" && ln -sf "$(xcrun --find lldb-dap)" "$HOME/.local/bin/lldb-dap"'
     creates: ~/.local/bin/lldb-dap
+    os: [macos]
 ```
 
 ### Dotfiles (`dotfiles.yaml` and `apps.yaml`)
@@ -118,7 +121,7 @@ hooks:
 Three delivery modes:
 
 - `link` (default): symlink into the repo.
-- `render`: render a MiniJinja template with profile variables (`{{ email }}`, `{{ profile }}`).
+- `render`: render a MiniJinja template with profile and platform variables (`{{ email }}`, `{{ profile }}`, `{{ os }}`, `{{ arch }}`).
 - `copy`: write a plain file and track its SHA256 hash in `state.json` (handy for apps like Zed that replace symlinks on save).
 
 ### Secrets (`secrets.yaml`)

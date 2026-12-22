@@ -107,6 +107,7 @@ pub fn capture_path(
         source: repo_source.clone(),
         mode,
         permissions: None,
+        os: Vec::new(),
     };
 
     if let Some(existing) = file

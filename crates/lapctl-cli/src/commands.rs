@@ -190,12 +190,17 @@ fn write_if_missing(deps: &RuntimeDeps, path: &Path, content: &str) -> anyhow::R
     Ok(())
 }
 
-/// Warn on stderr when the same package name is declared under multiple installers.
-pub(crate) fn warn_duplicate_packages(cfg: &LoadedConfig, err_out: &mut dyn Write, as_json: bool) {
+/// Warn on stderr when the same package name is declared under multiple installers for `platform`.
+pub(crate) fn warn_duplicate_packages(
+    cfg: &LoadedConfig,
+    platform: &lapctl_core::Platform,
+    err_out: &mut dyn Write,
+    as_json: bool,
+) {
     if as_json {
         return;
     }
-    for (name, kinds) in cfg.duplicate_package_names() {
+    for (name, kinds) in cfg.duplicate_package_names_for(platform) {
         let joined: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
         let _ = writeln!(
             err_out,
@@ -269,7 +274,7 @@ pub fn cmd_lock(
     err_out: &mut dyn Write,
 ) -> anyhow::Result<i32> {
     let cfg = load_repo_config(cli, deps)?;
-    warn_duplicate_packages(&cfg, err_out, cli.json);
+    warn_duplicate_packages(&cfg, &deps.platform, err_out, cli.json);
     let repo_dir = resolve_repo_dir(cli, deps.fs.as_ref());
     let lock_path = repo_dir.join("lapctl.lock");
     let existing = if deps.fs.exists(&lock_path) {
@@ -284,16 +289,30 @@ pub fn cmd_lock(
         Some(id) => UpgradeMode::Only(ResourceId::new(id)),
     };
 
-    // Only `lapctl lock --upgrade` triggers `brew update`.
-    if matches!(mode, UpgradeMode::All)
-        && cfg
+    // Only `lapctl lock --upgrade` triggers index updates.
+    if matches!(mode, UpgradeMode::All) {
+        if cfg
             .packages
             .iter()
-            .any(|p| p.installer == InstallerKind::Brew)
-        && deps.runner.which("brew").is_some()
-    {
-        let _ = writeln!(err_out, "Updating Homebrew formulas...");
-        let _ = deps.runner.run(&CommandSpec::new("brew").arg("update"));
+            .any(|p| p.installer == InstallerKind::Brew && p.applies_to(&deps.platform))
+            && deps.runner.which("brew").is_some()
+        {
+            let _ = writeln!(err_out, "Updating Homebrew formulas...");
+            let _ = deps.runner.run(&CommandSpec::new("brew").arg("update"));
+        }
+        if cfg
+            .packages
+            .iter()
+            .any(|p| p.installer == InstallerKind::Apt && p.applies_to(&deps.platform))
+            && deps.runner.which("apt-get").is_some()
+        {
+            let _ = writeln!(err_out, "Updating APT package lists...");
+            let _ = deps.runner.run(
+                &CommandSpec::new("sudo")
+                    .args(["apt-get", "update", "-qq"])
+                    .env("DEBIAN_FRONTEND", "noninteractive"),
+            );
+        }
     }
 
     let installers = build_installers(&cfg, deps);
@@ -345,7 +364,7 @@ pub fn cmd_plan(
     err_out: &mut dyn Write,
 ) -> anyhow::Result<i32> {
     let cfg = load_repo_config(cli, deps)?;
-    warn_duplicate_packages(&cfg, err_out, cli.json);
+    warn_duplicate_packages(&cfg, &deps.platform, err_out, cli.json);
     let ctx = build_ctx(cli, deps, true, strict, false);
     let lock_path = ctx.repo_dir.join("lapctl.lock");
     let state = StateFile::load(deps.fs.as_ref(), &ctx.state_file())?;
@@ -362,7 +381,7 @@ pub fn cmd_plan(
         )?;
     }
 
-    let require_lock = !cfg.packages.is_empty();
+    let require_lock = cfg.packages.iter().any(|p| p.applies_to(&deps.platform));
     let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, require_lock)?;
 
     let spinner = if show_spinner {
@@ -417,7 +436,7 @@ pub fn cmd_apply(
     err_out: &mut dyn Write,
 ) -> anyhow::Result<i32> {
     let cfg = load_repo_config(cli, deps)?;
-    warn_duplicate_packages(&cfg, err_out, cli.json);
+    warn_duplicate_packages(&cfg, &deps.platform, err_out, cli.json);
     let ctx = build_ctx(cli, deps, false, opts.strict, opts.force);
     let lock_path = ctx.repo_dir.join("lapctl.lock");
     let mut state = StateFile::load(deps.fs.as_ref(), &ctx.state_file())?;
@@ -433,7 +452,7 @@ pub fn cmd_apply(
         show_spinner,
     )?;
 
-    let require_lock = !cfg.packages.is_empty();
+    let require_lock = cfg.packages.iter().any(|p| p.applies_to(&deps.platform));
     let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, require_lock)?;
 
     let spinner = if show_spinner {
@@ -687,7 +706,7 @@ pub fn cmd_status(
     let lock_path = ctx.repo_dir.join("lapctl.lock");
     let lock = Lockfile::load_optional(deps.fs.as_ref(), &lock_path)?;
     let state = StateFile::load(deps.fs.as_ref(), &ctx.state_file())?;
-    let require_lock = !cfg.packages.is_empty();
+    let require_lock = cfg.packages.iter().any(|p| p.applies_to(&deps.platform));
     let resources = assemble_resources(&cfg, &lock, &state, &installers, &ctx, require_lock)?;
     let plan = Engine::plan(&resources, &ctx)?;
 
@@ -815,10 +834,13 @@ fn cmd_status_unmanaged(
         .collect();
     let mut observed_by_kind: BTreeMap<InstallerKind, Vec<ObservedPackage>> = BTreeMap::new();
     for (&kind, installer) in installers {
-        let observed = if kind == InstallerKind::Brew {
-            lapctl_installers::brew::observe_on_request(ctx)
-        } else {
-            installer.observe(ctx)
+        if kind == InstallerKind::Apt && !ctx.platform.is_linux() {
+            continue;
+        }
+        let observed = match kind {
+            InstallerKind::Brew => lapctl_installers::brew::observe_on_request(ctx),
+            InstallerKind::Apt => lapctl_installers::apt::observe_manual(ctx),
+            _ => installer.observe(ctx),
         };
         if let Ok(list) = observed {
             observed_by_kind.insert(kind, list);
@@ -1149,6 +1171,9 @@ fn cmd_secrets_check(cli: &Cli, deps: &RuntimeDeps, out: &mut dyn Write) -> anyh
     }
 
     for sf in &cfg.secrets.secret_files {
+        if !deps.platform.matches_os_filter(&sf.os) {
+            continue;
+        }
         let p = deps.fs.expand_tilde(&sf.path);
         let expected = u32::from_str_radix(sf.mode.trim_start_matches("0o"), 8).unwrap_or(0o600);
         if deps.fs.exists(&p) {
@@ -1339,39 +1364,7 @@ pub fn cmd_doctor(
 ) -> anyhow::Result<i32> {
     let mut checks = Vec::new();
 
-    // 1. Xcode Command Line Tools (macOS).
-    if deps.platform.is_macos() {
-        let xcode_ok = deps
-            .runner
-            .run(&CommandSpec::new("xcode-select").arg("-p"))
-            .is_ok_and(|o| o.success());
-        checks.push(DoctorCheck {
-            name: "Xcode CLT".into(),
-            ok: xcode_ok,
-            detail: if xcode_ok {
-                "installed".into()
-            } else {
-                "missing".into()
-            },
-            fix: (!xcode_ok).then(|| "xcode-select --install".into()),
-        });
-    }
-
-    checks.push(check_binary(
-        deps,
-        "Homebrew",
-        "brew",
-        "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"",
-    ));
-    checks.push(check_binary(deps, "Git", "git", "xcode-select --install"));
-    checks.push(check_binary(
-        deps,
-        "Cargo / rustup",
-        "cargo",
-        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
-    ));
-    checks.push(check_binary(deps, "uv", "uv", "brew install uv"));
-    checks.push(check_binary(deps, "Go", "go", "brew install go"));
+    check_platform_tools(deps, &mut checks);
 
     // 7. Disk space (>= 5 GB free on HOME filesystem).
     let home_str = deps.fs.home_dir().display().to_string();
@@ -1424,6 +1417,84 @@ pub fn cmd_doctor(
     } else {
         Ok(EXIT_CHANGES_OR_DRIFT)
     }
+}
+
+fn check_platform_tools(deps: &RuntimeDeps, checks: &mut Vec<DoctorCheck>) {
+    if deps.platform.is_macos() {
+        let xcode_ok = deps
+            .runner
+            .run(&CommandSpec::new("xcode-select").arg("-p"))
+            .is_ok_and(|o| o.success());
+        checks.push(DoctorCheck {
+            name: "Xcode CLT".into(),
+            ok: xcode_ok,
+            detail: if xcode_ok {
+                "installed".into()
+            } else {
+                "missing".into()
+            },
+            fix: (!xcode_ok).then(|| "xcode-select --install".into()),
+        });
+        checks.push(check_binary(
+            deps,
+            "Homebrew",
+            "brew",
+            "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"",
+        ));
+        checks.push(check_binary(deps, "Git", "git", "xcode-select --install"));
+        checks.push(check_binary(
+            deps,
+            "Cargo / rustup",
+            "cargo",
+            "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+        ));
+        checks.push(check_binary(deps, "uv", "uv", "brew install uv"));
+        checks.push(check_binary(deps, "Go", "go", "brew install go"));
+        return;
+    }
+
+    checks.push(check_binary(
+        deps,
+        "APT",
+        "apt-get",
+        "requires a Debian/Ubuntu-based Linux distribution",
+    ));
+    checks.push(check_binary(
+        deps,
+        "C compiler",
+        "cc",
+        "sudo apt-get install -y build-essential",
+    ));
+    checks.push(check_binary(
+        deps,
+        "curl",
+        "curl",
+        "sudo apt-get install -y curl",
+    ));
+    checks.push(check_binary(
+        deps,
+        "Git",
+        "git",
+        "sudo apt-get install -y git",
+    ));
+    checks.push(check_binary(
+        deps,
+        "Cargo / rustup",
+        "cargo",
+        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+    ));
+    checks.push(check_binary(
+        deps,
+        "uv",
+        "uv",
+        "curl -LsSf https://astral.sh/uv/install.sh | sh",
+    ));
+    checks.push(check_binary(
+        deps,
+        "Go",
+        "go",
+        "sudo apt-get install -y golang-go",
+    ));
 }
 
 fn check_binary(deps: &RuntimeDeps, name: &str, bin: &str, fix: &str) -> DoctorCheck {

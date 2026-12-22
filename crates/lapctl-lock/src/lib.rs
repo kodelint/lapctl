@@ -141,6 +141,9 @@ pub fn missing_or_stale_packages(
 ) -> Vec<ResourceId> {
     let mut missing = Vec::new();
     for spec in &config.packages {
+        if !spec.applies_to(platform) {
+            continue;
+        }
         let id = spec.resource_id();
         let ok = lock.find_package(&id, platform).is_some_and(|locked| {
             let version_ok = match spec.version.as_deref() {
@@ -202,6 +205,9 @@ pub fn resolve_lockfile(
         BTreeMap::new();
 
     for spec in &config.packages {
+        if !spec.applies_to(platform) {
+            continue;
+        }
         let id = spec.resource_id();
         active_ids.push(id.clone());
 

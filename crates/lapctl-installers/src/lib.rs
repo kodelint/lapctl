@@ -1,6 +1,7 @@
-//! Package installer backends (`cargo`, `brew`, `uv`, `go`, `url`), language toolchains,
+//! Package installer backends (`cargo`, `brew`, `apt`, `uv`, `go`, `url`), language toolchains,
 //! guarded post-install hooks, and batched `Resource` adapters.
 
+pub mod apt;
 pub mod brew;
 pub mod cargo;
 pub mod go;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use lapctl_core::{CommandRunner, Installer, InstallerKind};
 use secrecy::SecretString;
 
+pub use apt::AptInstaller;
 pub use brew::BrewInstaller;
 pub use cargo::CargoInstaller;
 pub use go::GoInstaller;
@@ -25,7 +27,7 @@ pub use toolchains::{GoToolchainResource, PythonToolchainResource, RustToolchain
 pub use url::{FakeHttpFetcher, HttpFetcher, UreqFetcher, UrlInstaller};
 pub use uv::UvInstaller;
 
-/// Build the default registry containing all five v1 installers.
+/// Build the default registry containing all six installers (`cargo`, `brew`, `apt`, `uv`, `go`, `url`).
 pub fn default_installers(
     runner: Arc<dyn CommandRunner>,
     go_toolchain: Option<String>,
@@ -35,7 +37,7 @@ pub fn default_installers(
     default_installers_with_fetcher(runner, go_toolchain, fetcher)
 }
 
-/// Build the five installers with an explicit [`HttpFetcher`] (supports offline tests).
+/// Build all six installers with an explicit [`HttpFetcher`] (supports offline tests).
 pub fn default_installers_with_fetcher(
     runner: Arc<dyn CommandRunner>,
     go_toolchain: Option<String>,
@@ -51,7 +53,11 @@ pub fn default_installers_with_fetcher(
     );
     map.insert(
         InstallerKind::Brew,
-        Arc::new(BrewInstaller::with_runner(runner)),
+        Arc::new(BrewInstaller::with_runner(Arc::clone(&runner))),
+    );
+    map.insert(
+        InstallerKind::Apt,
+        Arc::new(AptInstaller::with_runner(runner)),
     );
     map.insert(
         InstallerKind::Uv,

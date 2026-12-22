@@ -15,6 +15,10 @@ impl Platform {
     pub const AARCH64_APPLE_DARWIN: &'static str = "aarch64-apple-darwin";
     /// Intel macOS target triple.
     pub const X86_64_APPLE_DARWIN: &'static str = "x86_64-apple-darwin";
+    /// 64-bit x86 Linux (glibc) target triple.
+    pub const X86_64_UNKNOWN_LINUX_GNU: &'static str = "x86_64-unknown-linux-gnu";
+    /// 64-bit ARM Linux (glibc) target triple.
+    pub const AARCH64_UNKNOWN_LINUX_GNU: &'static str = "aarch64-unknown-linux-gnu";
 
     /// Create a platform from a target triple.
     pub fn new(triple: impl Into<String>) -> Self {
@@ -30,6 +34,8 @@ impl Platform {
         let triple = match (arch, os) {
             ("aarch64", "macos") => Self::AARCH64_APPLE_DARWIN.to_string(),
             ("x86_64", "macos") => Self::X86_64_APPLE_DARWIN.to_string(),
+            ("x86_64", "linux") => Self::X86_64_UNKNOWN_LINUX_GNU.to_string(),
+            ("aarch64", "linux") => Self::AARCH64_UNKNOWN_LINUX_GNU.to_string(),
             _ => format!("{arch}-unknown-{os}"),
         };
         Self { triple }
@@ -77,10 +83,69 @@ impl Platform {
     pub fn is_macos(&self) -> bool {
         self.triple.contains("darwin")
     }
+
+    /// Return true if this platform is Linux.
+    pub fn is_linux(&self) -> bool {
+        self.triple.contains("linux")
+    }
+
+    /// Return true if `os_filter` allows this platform.
+    ///
+    /// An empty filter matches every platform. Non-empty entries match `"macos"`, `"darwin"`,
+    /// `"linux"`, or an exact Rust target triple (for example `"x86_64-unknown-linux-gnu"`).
+    pub fn matches_os_filter(&self, os_filter: &[String]) -> bool {
+        if os_filter.is_empty() {
+            return true;
+        }
+        os_filter.iter().any(|raw| {
+            let entry = raw.trim().to_ascii_lowercase();
+            match entry.as_str() {
+                "macos" | "darwin" => self.is_macos(),
+                "linux" => self.is_linux(),
+                other => other == self.triple.to_ascii_lowercase(),
+            }
+        })
+    }
 }
 
 impl fmt::Display for Platform {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.triple)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_platform_helpers_and_os_filters() {
+        let mac = Platform::new(Platform::AARCH64_APPLE_DARWIN);
+        let linux_x64 = Platform::new(Platform::X86_64_UNKNOWN_LINUX_GNU);
+        let linux_arm = Platform::new(Platform::AARCH64_UNKNOWN_LINUX_GNU);
+
+        assert!(mac.is_macos());
+        assert!(!mac.is_linux());
+        assert_eq!(mac.os_name(), "darwin");
+
+        assert!(linux_x64.is_linux());
+        assert!(!linux_x64.is_macos());
+        assert_eq!(linux_x64.os_name(), "linux");
+        assert_eq!(linux_x64.rust_arch(), "x86_64");
+        assert_eq!(linux_x64.short_arch(), "amd64");
+
+        assert!(linux_arm.is_linux());
+        assert_eq!(linux_arm.rust_arch(), "aarch64");
+        assert_eq!(linux_arm.short_arch(), "arm64");
+
+        assert!(mac.matches_os_filter(&[]));
+        assert!(linux_x64.matches_os_filter(&[]));
+        assert!(mac.matches_os_filter(&["macos".into()]));
+        assert!(mac.matches_os_filter(&["darwin".into()]));
+        assert!(!mac.matches_os_filter(&["linux".into()]));
+        assert!(linux_x64.matches_os_filter(&["linux".into()]));
+        assert!(!linux_x64.matches_os_filter(&["macos".into()]));
+        assert!(linux_x64.matches_os_filter(&["x86_64-unknown-linux-gnu".into()]));
+        assert!(!linux_arm.matches_os_filter(&["x86_64-unknown-linux-gnu".into()]));
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use lapctl_core::{Fs, InstallerKind, PackageSpec};
+use lapctl_core::{Fs, InstallerKind, PackageSpec, Platform};
 use miette::NamedSource;
 use serde::de::DeserializeOwned;
 
@@ -50,19 +50,33 @@ pub struct LoadedConfig {
 impl LoadedConfig {
     /// Return package names declared under more than one installer (for example both `cargo` and `brew`).
     pub fn duplicate_package_names(&self) -> Vec<(String, Vec<InstallerKind>)> {
-        let mut by_name: BTreeMap<&str, Vec<InstallerKind>> = BTreeMap::new();
-        for pkg in &self.packages {
-            let entry = by_name.entry(pkg.name.as_str()).or_default();
-            if !entry.contains(&pkg.installer) {
-                entry.push(pkg.installer);
-            }
-        }
-        by_name
-            .into_iter()
-            .filter(|(_, kinds)| kinds.len() > 1)
-            .map(|(name, kinds)| (name.to_string(), kinds))
-            .collect()
+        collect_duplicate_package_names(self.packages.iter())
     }
+
+    /// Return package names declared under more than one installer that apply to `platform`.
+    pub fn duplicate_package_names_for(
+        &self,
+        platform: &Platform,
+    ) -> Vec<(String, Vec<InstallerKind>)> {
+        collect_duplicate_package_names(self.packages.iter().filter(|pkg| pkg.applies_to(platform)))
+    }
+}
+
+fn collect_duplicate_package_names<'a>(
+    packages: impl Iterator<Item = &'a PackageSpec>,
+) -> Vec<(String, Vec<InstallerKind>)> {
+    let mut by_name: BTreeMap<&'a str, Vec<InstallerKind>> = BTreeMap::new();
+    for pkg in packages {
+        let entry = by_name.entry(pkg.name.as_str()).or_default();
+        if !entry.contains(&pkg.installer) {
+            entry.push(pkg.installer);
+        }
+    }
+    by_name
+        .into_iter()
+        .filter(|(_, kinds)| kinds.len() > 1)
+        .map(|(name, kinds)| (name.to_string(), kinds))
+        .collect()
 }
 
 /// Parse a YAML file with strict schema checking and rich `miette` diagnostics.
@@ -265,15 +279,20 @@ impl MergeState {
         let apps: Vec<AppConfig> = self.app_map.into_values().collect();
         for app in &apps {
             if let Some(inst) = &app.install {
-                let pkg = inst.to_package_config(&app.name);
+                let mut pkg = inst.to_package_config(&app.name);
+                if pkg.os.is_empty() && !app.os.is_empty() {
+                    pkg.os.clone_from(&app.os);
+                }
                 self.pkg_map
                     .entry(format!("{}:{}", pkg.installer, pkg.name))
                     .or_insert(pkg);
             }
             for hook in &app.hooks {
-                self.hook_map
-                    .entry(hook.name.clone())
-                    .or_insert_with(|| hook.clone());
+                let mut h = hook.clone();
+                if h.os.is_empty() && !app.os.is_empty() {
+                    h.os.clone_from(&app.os);
+                }
+                self.hook_map.entry(h.name.clone()).or_insert(h);
             }
         }
 
@@ -628,7 +647,7 @@ packages:
             ConfigError::Yaml(diag) => {
                 assert_eq!(diag.message, "unknown installer `crago`");
                 assert_eq!(diag.label, "did you mean `cargo`?");
-                assert!(diag.help.unwrap().contains("cargo, brew, uv, go, url"));
+                assert!(diag.help.unwrap().contains("cargo, brew, apt, uv, go, url"));
             }
             other => panic!("expected Yaml error, got {other:?}"),
         }

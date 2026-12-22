@@ -1,6 +1,8 @@
 //! End-to-end integration tests, release-gate tests (idempotency, two-machine fingerprint,
 //! secret-leak canary), and CLI UX snapshot tests running offline against fake runners and temp HOMEs.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -893,6 +895,190 @@ packages:
     );
     assert_eq!(code, EXIT_OK, "done_out: {done_out}");
     assert!(done_out.contains("up to date"));
+}
+
+fn setup_linux_repo(repo: &Path, fs: &dyn Fs) {
+    fs.write(
+        &repo.join("lapctl.yaml"),
+        b"version: 1\ndefault_profile: base\nprofiles:\n  base:\n    variables: {}\n",
+    )
+    .unwrap();
+    fs.write(
+        &repo.join("packages.yaml"),
+        br#"
+packages:
+  - { name: ripgrep, installer: apt }
+  - { name: warp, installer: brew, cask: true }
+  - { name: mac-only-tool, installer: brew, os: [macos] }
+hooks:
+  - name: mac-hook
+    command: "true"
+    creates: ~/.mac-only
+    os: [macos]
+"#,
+    )
+    .unwrap();
+    fs.write(
+        &repo.join("dotfiles.yaml"),
+        br"
+dotfiles:
+  - { path: ~/.env-os, source: files/env-os.tmpl, mode: render }
+  - { path: ~/.macos-rc, source: files/macos-rc, os: [macos] }
+",
+    )
+    .unwrap();
+    fs.write(
+        &repo.join("files/env-os.tmpl"),
+        b"OS={{ os }}\nARCH={{ arch }}\n",
+    )
+    .unwrap();
+    fs.write(&repo.join("files/macos-rc"), b"mac\n").unwrap();
+    fs.write(
+        &repo.join("apps.yaml"),
+        br"
+apps:
+  - name: raycast
+    plist:
+      - domain: com.raycast.macos
+        source: apps/raycast/prefs.plist
+",
+    )
+    .unwrap();
+    fs.write(
+        &repo.join("secrets.yaml"),
+        b"secrets_file: ~/.config/lapctl/secrets.env\nshells: [bash]\nrequired: []\nsecret_files: []\n",
+    )
+    .unwrap();
+}
+
+fn setup_linux_runner() -> Arc<FakeCommandRunner> {
+    let installed_apt = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+    let apt_state = Arc::clone(&installed_apt);
+    let runner = Arc::new(
+        FakeCommandRunner::new()
+            .with_binary("apt-get", "/usr/bin/apt-get")
+            .with_binary("apt-cache", "/usr/bin/apt-cache")
+            .with_binary("dpkg-query", "/usr/bin/dpkg-query")
+            .with_binary("apt-mark", "/usr/bin/apt-mark")
+            .with_binary("cc", "/usr/bin/cc")
+            .with_binary("curl", "/usr/bin/curl")
+            .with_binary("git", "/usr/bin/git")
+            .with_binary("cargo", "/usr/bin/cargo")
+            .with_binary("uv", "/usr/bin/uv")
+            .with_binary("go", "/usr/bin/go")
+            .with_binary("sudo", "/usr/bin/sudo")
+            .with_binary("df", "/bin/df"),
+    );
+
+    let apt_install = Arc::clone(&installed_apt);
+    runner.on_handler(move |spec| {
+        if spec.program == "dpkg-query" {
+            let map = apt_state.lock().unwrap();
+            let mut lines = String::new();
+            for (k, v) in map.iter() {
+                let _ = writeln!(lines, "install ok installed\t{k}\t{v}");
+            }
+            return Some(Ok(CommandOutput::ok(lines)));
+        }
+        if spec.program == "sudo"
+            && spec.args.first().map(String::as_str) == Some("apt-get")
+            && spec.args.get(1).map(String::as_str) == Some("install")
+        {
+            if let Some(pkg) = spec.args.last() {
+                apt_install
+                    .lock()
+                    .unwrap()
+                    .insert(pkg.clone(), "14.1.1-1".into());
+            }
+            return Some(Ok(CommandOutput::ok("")));
+        }
+        None
+    });
+    runner.on_exact(
+        "apt-cache",
+        &["policy", "ripgrep"],
+        CommandOutput::ok("ripgrep:\n  Installed: (none)\n  Candidate: 14.1.1-1\n"),
+    );
+    runner.on_exact("apt-mark", &["showmanual"], CommandOutput::ok("ripgrep\n"));
+    runner.on_prefix(
+        "df",
+        &["-Pk"],
+        CommandOutput::ok(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100000000 10000000 90000000 10% /\n",
+        ),
+    );
+    runner.on_prefix("curl", &["-fsSI"], CommandOutput::ok("HTTP/2 200\n"));
+    runner
+}
+
+#[test]
+fn linux_end_to_end_apt_os_filters_doctor_and_upgrade() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("devbox");
+    let fs = Arc::new(LocalFs::new(tmp.path()));
+    setup_linux_repo(&repo, fs.as_ref());
+    let runner = setup_linux_runner();
+
+    let mut deps = make_deps(tmp.path(), Arc::clone(&runner), false);
+    deps.platform = Platform::new(Platform::X86_64_UNKNOWN_LINUX_GNU);
+
+    // 1. `doctor` on Linux checks APT / C compiler / curl instead of Xcode CLT / Homebrew.
+    let (code, doc_out, _) = run_cmd(&["--repo", repo.to_str().unwrap(), "doctor"], &deps);
+    assert_eq!(code, EXIT_OK, "doctor output:\n{doc_out}");
+    assert!(doc_out.contains("APT"));
+    assert!(doc_out.contains("C compiler"));
+    assert!(!doc_out.contains("Xcode CLT"));
+
+    // 2. `plan` on Linux includes `apt:ripgrep` and rendered `{{ os }}` dotfile,
+    //    and skips macOS-only cask, `os: [macos]` package/dotfile/hook, and plist.
+    let (code, initial_plan, plan_err) =
+        run_cmd(&["--repo", repo.to_str().unwrap(), "plan"], &deps);
+    assert_eq!(
+        code, EXIT_CHANGES_OR_DRIFT,
+        "err: {plan_err}\nout: {initial_plan}"
+    );
+    assert!(initial_plan.contains("pkg:apt:ripgrep"));
+    assert!(initial_plan.contains("file:~/.env-os"));
+    assert!(!initial_plan.contains("pkg:brew:warp"));
+    assert!(!initial_plan.contains("mac-only-tool"));
+    assert!(!initial_plan.contains("mac-hook"));
+    assert!(!initial_plan.contains("~/.macos-rc"));
+    assert!(!initial_plan.contains("com.raycast.macos"));
+
+    // 3. `apply --yes` installs ripgrep via sudo apt-get, writes lapctl.lock, and renders OS=linux.
+    let (code, apply_out, apply_err) =
+        run_cmd(&["--repo", repo.to_str().unwrap(), "apply", "--yes"], &deps);
+    assert_eq!(code, EXIT_OK, "err: {apply_err}\nout: {apply_out}");
+    assert_eq!(
+        fs.read_to_string(&fs.expand_tilde("~/.env-os")).unwrap(),
+        "OS=linux\nARCH=amd64\n"
+    );
+    assert!(fs.exists(&repo.join("lapctl.lock")));
+
+    // 4. Re-running `plan` is completely idempotent (exit 0).
+    let (code, second_plan, _) = run_cmd(&["--repo", repo.to_str().unwrap(), "plan"], &deps);
+    assert_eq!(code, EXIT_OK, "second plan not clean:\n{second_plan}");
+
+    // 5. Simulate newer Ubuntu apt candidate and verify `upgrade --only apt --check` detects it.
+    runner.on_exact(
+        "apt-cache",
+        &["policy", "ripgrep"],
+        CommandOutput::ok("ripgrep:\n  Installed: 14.1.1-1\n  Candidate: 14.1.2-1\n"),
+    );
+    let (code, up_out, _) = run_cmd(
+        &[
+            "--repo",
+            repo.to_str().unwrap(),
+            "upgrade",
+            "--only",
+            "apt",
+            "--check",
+        ],
+        &deps,
+    );
+    assert_eq!(code, EXIT_CHANGES_OR_DRIFT, "upgrade check:\n{up_out}");
+    assert!(up_out.contains("pkg:apt:ripgrep"));
+    assert!(up_out.contains("14.1.2-1"));
 }
 
 fn normalize_duration(text: &str) -> String {

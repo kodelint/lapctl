@@ -1,10 +1,10 @@
 #!/bin/sh
-# Bootstrap a fresh Apple Silicon macOS laptop for lapctl.
+# Bootstrap a fresh macOS or Linux (Ubuntu/Debian, etc.) machine for lapctl.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/kodelint/lapctl/main/scripts/bootstrap.sh | sh
 # Optional environment variables:
 #   LAPCTL_VERSION   Release tag to install (default: latest)
-#   LAPCTL_REPO_URL  Git URL of your laptop config repo to clone into ~/devbox
+#   LAPCTL_REPO_URL  Git URL of your config repo to clone into ~/devbox
 #   LAPCTL_REPO      Target path for the config repo (default: ~/devbox)
 #   LAPCTL_PROFILE   Profile name to check (default: base)
 
@@ -24,33 +24,75 @@ die() {
   exit 1
 }
 
-if [ "$(uname -s)" != "Darwin" ]; then
-  die "lapctl v1 supports macOS only"
-fi
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    die "neither sha256sum nor shasum found on PATH"
+  fi
+}
 
+OS="$(uname -s)"
 ARCH="$(uname -m)"
-if [ "$ARCH" != "arm64" ]; then
-  die "lapctl v1 ships prebuilt binaries for Apple Silicon (arm64); detected ${ARCH}"
-fi
-TRIPLE="aarch64-apple-darwin"
 
-# 1. Xcode Command Line Tools
-if ! xcode-select -p >/dev/null 2>&1; then
-  log "Installing Xcode Command Line Tools..."
-  xcode-select --install || true
-  die "Finish the Xcode Command Line Tools prompt, then re-run this script."
-fi
+case "${OS}:${ARCH}" in
+  Darwin:arm64)
+    TRIPLE="aarch64-apple-darwin"
+    ;;
+  Linux:x86_64|Linux:amd64)
+    TRIPLE="x86_64-unknown-linux-gnu"
+    ;;
+  Linux:aarch64|Linux:arm64)
+    TRIPLE="aarch64-unknown-linux-gnu"
+    ;;
+  *)
+    die "unsupported platform ${OS}/${ARCH} (supported: macOS arm64, Linux x86_64, Linux aarch64)"
+    ;;
+esac
 
-# 2. Homebrew
-if ! command -v brew >/dev/null 2>&1; then
-  log "Installing Homebrew..."
-  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-  if [ -x /opt/homebrew/bin/brew ]; then
-    eval "$(/opt/homebrew/bin/brew shellenv)"
+# 1. Platform prerequisites
+if [ "$OS" = "Darwin" ]; then
+  if ! xcode-select -p >/dev/null 2>&1; then
+    log "Installing Xcode Command Line Tools..."
+    xcode-select --install || true
+    die "Finish the Xcode Command Line Tools prompt, then re-run this script."
+  fi
+
+  if ! command -v brew >/dev/null 2>&1; then
+    log "Installing Homebrew..."
+    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+    if [ -x /opt/homebrew/bin/brew ]; then
+      eval "$(/opt/homebrew/bin/brew shellenv)"
+    fi
+  fi
+elif [ "$OS" = "Linux" ]; then
+  MISSING_PKGS=""
+  for bin_pkg in curl:curl tar:tar git:git; do
+    BIN="${bin_pkg%%:*}"
+    PKG="${bin_pkg#*:}"
+    if ! command -v "$BIN" >/dev/null 2>&1; then
+      MISSING_PKGS="${MISSING_PKGS} ${PKG}"
+    fi
+  done
+  if [ -n "$MISSING_PKGS" ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      log "Installing missing prerequisites via apt-get:${MISSING_PKGS}"
+      SUDO=""
+      if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+        SUDO="sudo"
+      fi
+      $SUDO apt-get update -qq
+      # shellcheck disable=SC2086
+      DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y --no-install-recommends $MISSING_PKGS ca-certificates
+    else
+      die "missing required commands:${MISSING_PKGS}; install them with your package manager and re-run"
+    fi
   fi
 fi
 
-# 3. Download prebuilt lapctl binary with SHA256 verification
+# 2. Download prebuilt lapctl binary with SHA256 verification
 mkdir -p "$INSTALL_DIR"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -70,25 +112,31 @@ curl -fsSL --retry 3 "${BASE_URL}/${SHA_FILE}" -o "${TMP_DIR}/${SHA_FILE}"
 
 log "Verifying SHA256 checksum..."
 EXPECTED_SHA="$(awk '{print $1}' "${TMP_DIR}/${SHA_FILE}")"
-ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+ACTUAL_SHA="$(sha256_of "${TMP_DIR}/${ARCHIVE}")"
 if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
   die "Checksum mismatch: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
 fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
 install -m 0755 "${TMP_DIR}/lapctl" "${INSTALL_DIR}/lapctl"
-xattr -d com.apple.quarantine "${INSTALL_DIR}/lapctl" >/dev/null 2>&1 || true
+if [ "$OS" = "Darwin" ]; then
+  xattr -d com.apple.quarantine "${INSTALL_DIR}/lapctl" >/dev/null 2>&1 || true
+fi
 
 export PATH="${INSTALL_DIR}:${PATH}"
 log "Installed lapctl to ${INSTALL_DIR}/lapctl"
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *) log "Add ${INSTALL_DIR} to your PATH in ~/.bashrc or ~/.zshrc." ;;
+esac
 
-# 4. Clone config repo if requested
+# 3. Clone config repo if requested
 if [ -n "${LAPCTL_REPO_URL:-}" ] && [ ! -d "$TARGET_REPO" ]; then
   log "Cloning ${LAPCTL_REPO_URL} into ${TARGET_REPO}..."
   git clone "$LAPCTL_REPO_URL" "$TARGET_REPO"
 fi
 
-# 5. Run doctor and plan
+# 4. Run doctor and plan
 log "Running lapctl doctor..."
 lapctl doctor --repo "$TARGET_REPO" || true
 

@@ -22,6 +22,8 @@ pub enum InstallerKind {
     Cargo,
     /// Homebrew formulae and casks.
     Brew,
+    /// Debian/Ubuntu packages installed via `apt-get`.
+    Apt,
     /// Python CLI tools installed via `uv tool install`.
     Uv,
     /// Go binaries installed via `go install`.
@@ -32,13 +34,14 @@ pub enum InstallerKind {
 
 impl InstallerKind {
     /// Return all supported installer names.
-    pub const ALL: &'static [&'static str] = &["cargo", "brew", "uv", "go", "url"];
+    pub const ALL: &'static [&'static str] = &["cargo", "brew", "apt", "uv", "go", "url"];
 
     /// Return the lowercase string name of this installer.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cargo => "cargo",
             Self::Brew => "brew",
+            Self::Apt => "apt",
             Self::Uv => "uv",
             Self::Go => "go",
             Self::Url => "url",
@@ -59,11 +62,12 @@ impl FromStr for InstallerKind {
         match s {
             "cargo" => Ok(Self::Cargo),
             "brew" => Ok(Self::Brew),
+            "apt" => Ok(Self::Apt),
             "uv" => Ok(Self::Uv),
             "go" => Ok(Self::Go),
             "url" => Ok(Self::Url),
             other => Err(CoreError::InvalidConfig(format!(
-                "unknown installer `{other}`; valid installers are cargo, brew, uv, go, url"
+                "unknown installer `{other}`; valid installers are cargo, brew, apt, uv, go, url"
             ))),
         }
     }
@@ -102,12 +106,32 @@ pub struct PackageSpec {
     pub bin: Option<String>,
     /// Optional pre-pinned SHA256 hex digest.
     pub sha256: Option<String>,
+    /// Optional OS or target-triple filter (for example `["macos"]` or `["linux"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub os: Vec<String>,
 }
 
 impl PackageSpec {
     /// Return the stable [`ResourceId`] for this package.
     pub fn resource_id(&self) -> ResourceId {
         ResourceId::pkg(self.installer, &self.name)
+    }
+
+    /// Return true if this package applies to `platform`.
+    ///
+    /// Respects explicit `os:` filters and automatically skips platform-exclusive installers
+    /// (`apt` on non-Linux, Homebrew casks on non-macOS) so one config repo can target both OSes.
+    pub fn applies_to(&self, platform: &Platform) -> bool {
+        if !platform.matches_os_filter(&self.os) {
+            return false;
+        }
+        if self.installer == InstallerKind::Apt && !platform.is_linux() {
+            return false;
+        }
+        if self.installer == InstallerKind::Brew && self.cask && !platform.is_macos() {
+            return false;
+        }
+        true
     }
 }
 

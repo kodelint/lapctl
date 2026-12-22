@@ -176,7 +176,7 @@ pub struct RustToolchainConfig {
 pub struct PackageConfig {
     /// Package or binary name.
     pub name: String,
-    /// Installer backend (`cargo`, `brew`, `uv`, `go`, `url`).
+    /// Installer backend (`cargo`, `brew`, `apt`, `uv`, `go`, `url`).
     pub installer: InstallerKind,
     /// Version spec (`"14.1.1"`, `"latest"`, or omitted for `brew`).
     #[serde(default)]
@@ -217,6 +217,9 @@ pub struct PackageConfig {
     /// Optional explicit SHA256 pin.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Optional OS or target-triple filter (for example `[macos]` or `[linux]`).
+    #[serde(default)]
+    pub os: Vec<String>,
 }
 
 impl PackageConfig {
@@ -241,6 +244,7 @@ impl PackageConfig {
             asset: self.asset.clone(),
             bin: self.bin.clone(),
             sha256: self.sha256.clone(),
+            os: self.os.clone(),
         }
     }
 }
@@ -262,6 +266,9 @@ pub struct PostInstallHookConfig {
     /// Resource IDs that must complete before this hook runs.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Optional OS or target-triple filter (for example `[macos]` or `[linux]`).
+    #[serde(default)]
+    pub os: Vec<String>,
 }
 
 /// Contents of `dotfiles.yaml`.
@@ -300,6 +307,9 @@ pub struct DotfileConfig {
     /// Optional octal permission string (for example `"0644"`).
     #[serde(default)]
     pub permissions: Option<String>,
+    /// Optional OS or target-triple filter (for example `[macos]` or `[linux]`).
+    #[serde(default)]
+    pub os: Vec<String>,
 }
 
 /// Contents of `apps.yaml`.
@@ -332,6 +342,9 @@ pub struct AppConfig {
     /// App-specific guarded post-install hooks.
     #[serde(default)]
     pub hooks: Vec<PostInstallHookConfig>,
+    /// Optional OS or target-triple filter (for example `[macos]` or `[linux]`).
+    #[serde(default)]
+    pub os: Vec<String>,
 }
 
 /// Installation details embedded inside an [`AppConfig`].
@@ -382,6 +395,9 @@ pub struct AppInstallConfig {
     /// Optional SHA256 pin.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Optional OS or target-triple filter (for example `[macos]` or `[linux]`).
+    #[serde(default)]
+    pub os: Vec<String>,
 }
 
 impl AppInstallConfig {
@@ -403,6 +419,7 @@ impl AppInstallConfig {
             asset: self.asset.clone(),
             bin: self.bin.clone(),
             sha256: self.sha256.clone(),
+            os: self.os.clone(),
         }
     }
 }
@@ -488,6 +505,9 @@ pub struct SecretFileConfig {
     /// Expected octal mode string (defaults to `"0600"`).
     #[serde(default = "default_secret_mode")]
     pub mode: String,
+    /// Optional OS or target-triple filter (for example `[macos]` or `[linux]`).
+    #[serde(default)]
+    pub os: Vec<String>,
 }
 
 fn default_secret_mode() -> String {

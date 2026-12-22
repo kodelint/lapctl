@@ -45,7 +45,7 @@ pub fn write_quick_overview(w: &mut dyn Write, style: &RenderStyle) -> std::io::
     };
     writeln!(
         w,
-        "{title}: reproducible macOS laptop setup from a git repo.\n"
+        "{title}: reproducible macOS & Linux setup from a git repo.\n"
     )?;
     writeln!(w, "Common commands:")?;
     writeln!(w, "  lapctl plan       Preview changes against lapctl.lock")?;

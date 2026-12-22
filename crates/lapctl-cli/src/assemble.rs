@@ -32,15 +32,22 @@ pub fn assemble_resources(
 
     push_toolchains_and_packages(config, lock, installers, ctx, require_lock, &mut resources)?;
 
-    // 3. Regular dotfiles (with profile and hostname injected into template variables).
+    // 3. Regular dotfiles (with profile, platform, and hostname injected into template variables).
     let mut vars = config.variables.clone();
     vars.insert("profile".into(), config.profile.clone());
+    vars.entry("os".into())
+        .or_insert_with(|| ctx.platform.os_name().to_string());
+    vars.entry("arch".into())
+        .or_insert_with(|| ctx.platform.short_arch().to_string());
     if let Some(host) = &config.hostname {
         vars.insert("hostname".into(), host.clone());
     }
 
     let mut dotfile_paths = BTreeSet::new();
     for df in &config.dotfiles {
+        if !ctx.platform.matches_os_filter(&df.os) {
+            continue;
+        }
         dotfile_paths.insert(df.path.clone());
         let id = ResourceId::file(&df.path);
         let last_hash = state.last_written_hash(&id).map(ToString::to_string);
@@ -55,40 +62,15 @@ pub fn assemble_resources(
     }
 
     // 4. App config files and macOS plists (depend on their app's package when present).
-    for app in &config.apps {
-        let app_pkg_dep: Vec<ResourceId> = app
-            .install
-            .as_ref()
-            .map(|inst| {
-                let pkg = inst.to_package_config(&app.name);
-                vec![ResourceId::pkg(pkg.installer, &pkg.name)]
-            })
-            .unwrap_or_default();
-
-        for file_cfg in &app.files {
-            if dotfile_paths.contains(&file_cfg.path) {
-                continue;
-            }
-            let id = ResourceId::file(&file_cfg.path);
-            let last_hash = state.last_written_hash(&id).map(ToString::to_string);
-            resources.push(Box::new(DotfileResource::new(
-                file_cfg.clone(),
-                ResourceKind::AppConfig,
-                vars.clone(),
-                last_hash,
-                deny_paths.clone(),
-                app_pkg_dep.clone(),
-            )));
-        }
-
-        for plist_cfg in &app.plist {
-            resources.push(Box::new(PlistResource::new(
-                plist_cfg.clone(),
-                app.process_name.clone(),
-                app_pkg_dep.clone(),
-            )));
-        }
-    }
+    push_app_resources(
+        config,
+        state,
+        ctx,
+        &vars,
+        &deny_paths,
+        &dotfile_paths,
+        &mut resources,
+    );
 
     // 5. Secrets shell hooks, required secret keys, and required secret files.
     for shell in &config.secrets.shells {
@@ -110,11 +92,17 @@ pub fn assemble_resources(
         )));
     }
     for sf in &config.secrets.secret_files {
+        if !ctx.platform.matches_os_filter(&sf.os) {
+            continue;
+        }
         resources.push(Box::new(SecretFileResource::new(sf.clone())));
     }
 
     // 6. Guarded post-install hooks.
     for hook in &config.hooks {
+        if !ctx.platform.matches_os_filter(&hook.os) {
+            continue;
+        }
         let deps: Vec<ResourceId> = hook
             .depends_on
             .iter()
@@ -130,6 +118,63 @@ pub fn assemble_resources(
     }
 
     Ok(resources)
+}
+
+fn push_app_resources(
+    config: &LoadedConfig,
+    state: &StateFile,
+    ctx: &Ctx,
+    vars: &BTreeMap<String, String>,
+    deny_paths: &[std::path::PathBuf],
+    dotfile_paths: &BTreeSet<String>,
+    resources: &mut Vec<Box<dyn Resource>>,
+) {
+    for app in &config.apps {
+        if !ctx.platform.matches_os_filter(&app.os) {
+            continue;
+        }
+        let app_pkg_dep: Vec<ResourceId> = app
+            .install
+            .as_ref()
+            .and_then(|inst| {
+                let mut pkg = inst.to_package_config(&app.name);
+                if pkg.os.is_empty() && !app.os.is_empty() {
+                    pkg.os.clone_from(&app.os);
+                }
+                let spec = pkg.to_spec(config.toolchains.python.as_deref());
+                spec.applies_to(&ctx.platform)
+                    .then(|| vec![ResourceId::pkg(pkg.installer, &pkg.name)])
+            })
+            .unwrap_or_default();
+
+        for file_cfg in &app.files {
+            if !ctx.platform.matches_os_filter(&file_cfg.os)
+                || dotfile_paths.contains(&file_cfg.path)
+            {
+                continue;
+            }
+            let id = ResourceId::file(&file_cfg.path);
+            let last_hash = state.last_written_hash(&id).map(ToString::to_string);
+            resources.push(Box::new(DotfileResource::new(
+                file_cfg.clone(),
+                ResourceKind::AppConfig,
+                vars.clone(),
+                last_hash,
+                deny_paths.to_vec(),
+                app_pkg_dep.clone(),
+            )));
+        }
+
+        if ctx.platform.is_macos() {
+            for plist_cfg in &app.plist {
+                resources.push(Box::new(PlistResource::new(
+                    plist_cfg.clone(),
+                    app.process_name.clone(),
+                    app_pkg_dep.clone(),
+                )));
+            }
+        }
+    }
 }
 
 fn push_toolchains_and_packages(
@@ -172,6 +217,9 @@ fn push_toolchains_and_packages(
     let mut missing: Vec<String> = Vec::new();
     let mut matched: Vec<(&lapctl_core::PackageSpec, lapctl_core::LockedPackage)> = Vec::new();
     for spec in &config.packages {
+        if !spec.applies_to(&ctx.platform) {
+            continue;
+        }
         let id = spec.resource_id();
         match lock.find_package(&id, &ctx.platform) {
             Some(l) => matched.push((spec, l.clone())),

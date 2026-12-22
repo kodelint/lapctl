@@ -393,6 +393,7 @@ mod tests {
             asset: None,
             bin: None,
             sha256: None,
+            os: vec![],
         };
         let platform = Platform::new(Platform::AARCH64_APPLE_DARWIN);
         assert_eq!(

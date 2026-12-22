@@ -205,7 +205,11 @@ struct GithubAsset {
 
 /// Expand `{version}`, `{os}`, `{arch}`, `{rust_arch}`, and `{short_arch}` placeholders.
 pub fn expand_template(template: &str, version: &str, platform: &Platform) -> String {
-    let arch = if template.contains("apple-darwin") {
+    let arch = if template.contains("apple-darwin")
+        || template.contains("linux-gnu")
+        || template.contains("linux-musl")
+        || template.contains("unknown-linux")
+    {
         platform.rust_arch()
     } else {
         platform.short_arch()
@@ -233,6 +237,10 @@ pub enum ArtifactFormat {
     Dmg,
     /// macOS installer package (`.pkg`, requires `sudo`).
     Pkg,
+    /// Debian/Ubuntu package (`.deb`, requires `sudo`).
+    Deb,
+    /// Linux portable executable image (`.AppImage`).
+    AppImage,
 }
 
 /// Detect the artifact format from its download URL or filename.
@@ -254,6 +262,10 @@ pub fn detect_format(url: &str) -> ArtifactFormat {
         ArtifactFormat::Dmg
     } else if ext.as_deref() == Some("pkg") {
         ArtifactFormat::Pkg
+    } else if ext.as_deref() == Some("deb") {
+        ArtifactFormat::Deb
+    } else if ext.as_deref() == Some("appimage") {
+        ArtifactFormat::AppImage
     } else {
         ArtifactFormat::RawBinary
     }
@@ -266,7 +278,7 @@ pub fn extract_binary_from_archive(
     bin_name: &str,
 ) -> CoreResult<Vec<u8>> {
     match format {
-        ArtifactFormat::RawBinary => Ok(archive_bytes.to_vec()),
+        ArtifactFormat::RawBinary | ArtifactFormat::AppImage => Ok(archive_bytes.to_vec()),
         ArtifactFormat::TarGz => {
             let decoder = GzDecoder::new(Cursor::new(archive_bytes));
             extract_from_tar(tar::Archive::new(decoder), bin_name)
@@ -278,6 +290,9 @@ pub fn extract_binary_from_archive(
         ArtifactFormat::Zip => extract_from_zip(archive_bytes, bin_name),
         ArtifactFormat::Dmg | ArtifactFormat::Pkg => Err(CoreError::Archive(
             "dmg and pkg artifacts are handled by macOS installer tools".into(),
+        )),
+        ArtifactFormat::Deb => Err(CoreError::Archive(
+            "deb artifacts are handled by apt-get".into(),
         )),
     }
 }
@@ -640,6 +655,12 @@ fn install_dmg(
 }
 
 fn install_pkg(ctx: &Ctx, cached_path: &Path, expected_sha: &str) -> CoreResult<(PathBuf, String)> {
+    if !ctx.platform.is_macos() {
+        return Err(CoreError::InvalidConfig(format!(
+            "cannot install macOS `.pkg` artifact on `{}`",
+            ctx.platform
+        )));
+    }
     let cmd = CommandSpec::new("sudo").args([
         "installer",
         "-pkg",
@@ -656,6 +677,36 @@ fn install_pkg(ctx: &Ctx, cached_path: &Path, expected_sha: &str) -> CoreResult<
         });
     }
     Ok((cached_path.to_path_buf(), expected_sha.to_string()))
+}
+
+fn install_deb(
+    ctx: &Ctx,
+    pkg: &LockedPackage,
+    artifact_bytes: &[u8],
+    expected_sha: &str,
+) -> CoreResult<(PathBuf, String)> {
+    if !ctx.platform.is_linux() {
+        return Err(CoreError::InvalidConfig(format!(
+            "cannot install Linux `.deb` artifact on `{}`",
+            ctx.platform
+        )));
+    }
+    let deb_path = ctx
+        .downloads_cache_dir()
+        .join(format!("{}-{expected_sha}.deb", pkg.name));
+    ctx.fs.write(&deb_path, artifact_bytes)?;
+    let cmd = CommandSpec::new("sudo")
+        .args(["apt-get", "install", "-y", &deb_path.display().to_string()])
+        .env("DEBIAN_FRONTEND", "noninteractive");
+    let out = ctx.runner.run(&cmd)?;
+    if !out.success() {
+        return Err(CoreError::CommandFailed {
+            program: cmd.program,
+            code: out.status_code,
+            stderr: out.stderr_str(),
+        });
+    }
+    Ok((deb_path, expected_sha.to_string()))
 }
 
 impl Installer for UrlInstaller {
@@ -725,6 +776,20 @@ impl Installer for UrlInstaller {
             )));
         };
 
+        let format = detect_format(&resolved_url);
+        if matches!(format, ArtifactFormat::Dmg | ArtifactFormat::Pkg) && !platform.is_macos() {
+            return Err(CoreError::InvalidConfig(format!(
+                "url package `{}` resolves to macOS-only artifact `{resolved_url}` on `{platform}`; add `os: [macos]` or a Linux asset",
+                spec.name
+            )));
+        }
+        if format == ArtifactFormat::Deb && !platform.is_linux() {
+            return Err(CoreError::InvalidConfig(format!(
+                "url package `{}` resolves to Linux `.deb` artifact `{resolved_url}` on `{platform}`; add `os: [linux]`",
+                spec.name
+            )));
+        }
+
         let sha256 = if let Some(pinned) = &spec.sha256 {
             pinned.to_ascii_lowercase()
         } else {
@@ -732,7 +797,7 @@ impl Installer for UrlInstaller {
             sha256_bytes(&bytes)
         };
 
-        let needs_sudo = detect_format(&resolved_url) == ArtifactFormat::Pkg;
+        let needs_sudo = matches!(format, ArtifactFormat::Pkg | ArtifactFormat::Deb);
 
         Ok(LockedPackage {
             id: spec.resource_id(),
@@ -938,7 +1003,10 @@ impl Installer for UrlInstaller {
         let bin_name = pkg.bin.as_deref().unwrap_or(&pkg.name);
 
         let (dest_path, binary_sha256) = match format {
-            ArtifactFormat::RawBinary | ArtifactFormat::TarGz | ArtifactFormat::TarXz => {
+            ArtifactFormat::RawBinary
+            | ArtifactFormat::AppImage
+            | ArtifactFormat::TarGz
+            | ArtifactFormat::TarXz => {
                 let binary = extract_binary_from_archive(format, &artifact_bytes, bin_name)?;
                 let dest = ctx.fs.expand_tilde(&format!("~/.local/bin/{bin_name}"));
                 ctx.fs.write(&dest, &binary)?;
@@ -947,7 +1015,9 @@ impl Installer for UrlInstaller {
                 (dest, sha256_bytes(&binary))
             }
             ArtifactFormat::Zip => {
-                if let Some(app_name) = detect_app_bundle_in_zip(&artifact_bytes, bin_name)? {
+                if ctx.platform.is_macos()
+                    && let Some(app_name) = detect_app_bundle_in_zip(&artifact_bytes, bin_name)?
+                {
                     install_app_from_zip(
                         ctx,
                         &self.applications_dir,
@@ -965,15 +1035,24 @@ impl Installer for UrlInstaller {
                     (dest, sha256_bytes(&binary))
                 }
             }
-            ArtifactFormat::Dmg => install_dmg(
-                ctx,
-                &self.applications_dir,
-                pkg,
-                bin_name,
-                &cached_path,
-                expected_sha,
-            )?,
+            ArtifactFormat::Dmg => {
+                if !ctx.platform.is_macos() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "cannot install macOS `.dmg` artifact on `{}`",
+                        ctx.platform
+                    )));
+                }
+                install_dmg(
+                    ctx,
+                    &self.applications_dir,
+                    pkg,
+                    bin_name,
+                    &cached_path,
+                    expected_sha,
+                )?
+            }
             ArtifactFormat::Pkg => install_pkg(ctx, &cached_path, expected_sha)?,
+            ArtifactFormat::Deb => install_deb(ctx, pkg, &artifact_bytes, expected_sha)?,
         };
 
         let receipt = UrlReceipt {
@@ -1066,6 +1145,7 @@ mod tests {
             asset: Some("starship-{arch}-apple-darwin.tar.gz".into()),
             bin: Some("starship".into()),
             sha256: None,
+            os: vec![],
         };
 
         let platform = Platform::new(Platform::AARCH64_APPLE_DARWIN);
@@ -1342,5 +1422,99 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(action.action, lapctl_core::ActionKind::Update);
+    }
+
+    #[test]
+    fn linux_deb_appimage_templates_and_no_quarantine() {
+        let linux = Platform::new(Platform::X86_64_UNKNOWN_LINUX_GNU);
+        assert_eq!(
+            expand_template("starship-{arch}-unknown-linux-gnu.tar.gz", "1.0.0", &linux),
+            "starship-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            expand_template("tool_{os}_{arch}.tar.gz", "1.0.0", &linux),
+            "tool_linux_amd64.tar.gz"
+        );
+        assert_eq!(
+            detect_format("https://example.test/app_1.0_amd64.deb"),
+            ArtifactFormat::Deb
+        );
+        assert_eq!(
+            detect_format("https://example.test/App-1.0.AppImage"),
+            ArtifactFormat::AppImage
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = Arc::new(LocalFs::new(tmp.path()));
+        let runner = Arc::new(FakeCommandRunner::new());
+        let deb_bytes = b"fake-deb-payload".to_vec();
+        let deb_sha = sha256_bytes(&deb_bytes);
+        let appimage_bytes = b"#!/bin/sh\necho hi\n".to_vec();
+        let appimage_sha = sha256_bytes(&appimage_bytes);
+
+        let fetcher = Arc::new(FakeHttpFetcher::new());
+        fetcher.register("https://example.test/demo_1.0_amd64.deb", deb_bytes);
+        fetcher.register("https://example.test/Demo.AppImage", appimage_bytes);
+
+        let mut ctx = Ctx::new(tmp.path(), Arc::clone(&runner) as _, Arc::clone(&fs) as _);
+        ctx.platform = linux.clone();
+        let installer = UrlInstaller::new(fetcher);
+
+        // .deb resolves with needs_sudo=true and installs via `sudo apt-get install -y <path>.deb`.
+        let deb_spec = PackageSpec {
+            name: "demo".into(),
+            installer: InstallerKind::Url,
+            version: Some("1.0".into()),
+            cask: false,
+            tap: None,
+            features: vec![],
+            git: None,
+            branch: None,
+            module: None,
+            python: None,
+            url: Some("https://example.test/demo_1.0_amd64.deb".into()),
+            github: None,
+            asset: None,
+            bin: None,
+            sha256: None,
+            os: vec![],
+        };
+        let locked_deb = installer.resolve(&deb_spec, &linux).unwrap();
+        assert!(locked_deb.needs_sudo);
+        assert_eq!(locked_deb.sha256.as_deref(), Some(deb_sha.as_str()));
+
+        let deb_cache_path = ctx
+            .downloads_cache_dir()
+            .join(format!("demo-{deb_sha}.deb"))
+            .display()
+            .to_string();
+        runner.on_exact(
+            "sudo",
+            &["apt-get", "install", "-y", &deb_cache_path],
+            CommandOutput::ok(""),
+        );
+        installer.install(&locked_deb, &ctx).unwrap();
+
+        // .AppImage installs executable into ~/.local/bin without running xattr.
+        let app_spec = PackageSpec {
+            name: "demo-app".into(),
+            url: Some("https://example.test/Demo.AppImage".into()),
+            bin: Some("demo-app".into()),
+            ..deb_spec.clone()
+        };
+        let locked_app = installer.resolve(&app_spec, &linux).unwrap();
+        assert!(!locked_app.needs_sudo);
+        assert_eq!(locked_app.sha256.as_deref(), Some(appimage_sha.as_str()));
+        installer.install(&locked_app, &ctx).unwrap();
+        assert!(fs.exists(&fs.expand_tilde("~/.local/bin/demo-app")));
+        assert!(!runner.recorded().iter().any(|c| c.program == "xattr"));
+
+        // .dmg fails cleanly on Linux.
+        let dmg_spec = PackageSpec {
+            name: "maconly".into(),
+            url: Some("https://example.test/MacOnly.dmg".into()),
+            ..deb_spec
+        };
+        assert!(installer.resolve(&dmg_spec, &linux).is_err());
     }
 }

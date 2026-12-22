@@ -701,6 +701,7 @@ mod tests {
             asset: None,
             bin: None,
             sha256: None,
+            os: Vec::new(),
         };
         let specs = [
             brew_spec("jq", false),

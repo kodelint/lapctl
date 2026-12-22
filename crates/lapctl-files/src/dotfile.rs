@@ -347,6 +347,7 @@ mod tests {
                 source: "files/zsh/.zshrc".into(),
                 mode: FileMode::Link,
                 permissions: None,
+                os: Vec::new(),
             },
             ResourceKind::Dotfile,
             BTreeMap::new(),
@@ -389,6 +390,7 @@ mod tests {
             source: "files/git/.gitconfig.tmpl".into(),
             mode: FileMode::Render,
             permissions: None,
+            os: Vec::new(),
         };
 
         let res1 = DotfileResource::new(
@@ -471,6 +473,7 @@ mod tests {
                 source: "files/zsh/.zshrc".into(),
                 mode: FileMode::Link,
                 permissions: None,
+                os: Vec::new(),
             },
             ResourceKind::Dotfile,
             BTreeMap::new(),

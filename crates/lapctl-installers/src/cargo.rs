@@ -538,6 +538,7 @@ mod tests {
             asset: None,
             bin: None,
             sha256: None,
+            os: vec![],
         };
         assert_eq!(
             installer.latest_version(&bat_spec, &platform).unwrap(),

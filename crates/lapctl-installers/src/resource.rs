@@ -31,6 +31,7 @@ impl BatchObserver {
         for kind in [
             InstallerKind::Cargo,
             InstallerKind::Brew,
+            InstallerKind::Apt,
             InstallerKind::Uv,
             InstallerKind::Go,
             InstallerKind::Url,
@@ -86,7 +87,7 @@ impl PackageResource {
             InstallerKind::Cargo => Some(ResourceId::toolchain("rust")),
             InstallerKind::Go => Some(ResourceId::toolchain("go")),
             InstallerKind::Uv => Some(ResourceId::toolchain("python")),
-            InstallerKind::Brew | InstallerKind::Url => None,
+            InstallerKind::Brew | InstallerKind::Apt | InstallerKind::Url => None,
         };
         if let Some(tc) = needed_tc
             && available_toolchains.contains(&tc)
@@ -225,14 +226,18 @@ impl Resource for PackageResource {
         }
         let obs_ver = observed.version.as_deref().unwrap_or("");
         if !obs_ver.is_empty() && obs_ver != self.locked.version {
-            if self.locked.installer == InstallerKind::Brew {
+            if matches!(
+                self.locked.installer,
+                InstallerKind::Brew | InstallerKind::Apt
+            ) {
+                let kind = self.locked.installer;
                 if ctx.strict {
                     return Ok(Some(PlannedAction {
                         id: self.locked.id.clone(),
                         kind: ResourceKind::Package,
                         action: ActionKind::NeedsAttention,
                         summary: format!(
-                            "brew version mismatch: installed {obs_ver}, locked {}",
+                            "{kind} version mismatch: installed {obs_ver}, locked {}",
                             self.locked.version
                         ),
                         detail: None,
@@ -247,7 +252,7 @@ impl Resource for PackageResource {
                     kind: ResourceKind::Package,
                     action: ActionKind::Warn,
                     summary: format!(
-                        "{obs_ver} != {} (brew drift; use --strict to fail)",
+                        "{obs_ver} != {} ({kind} drift; use --strict to fail)",
                         self.locked.version
                     ),
                     detail: None,

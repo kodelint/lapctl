@@ -25,7 +25,7 @@ pub struct UpgradeOptions<'a> {
     pub check: bool,
     /// Skip interactive confirmation prompt.
     pub yes: bool,
-    /// Limit to matching resource IDs, installer names (`brew`, `cargo`, `go`, `uv`, `url`), or globs.
+    /// Limit to matching resource IDs, installer names (`brew`, `apt`, `cargo`, `go`, `uv`, `url`), or globs.
     pub only: &'a [String],
     /// Exclude matching resource IDs, installer names, or globs.
     pub skip: &'a [String],
@@ -58,9 +58,14 @@ pub fn cmd_upgrade(
     err_out: &mut dyn Write,
 ) -> anyhow::Result<i32> {
     let cfg = load_repo_config(cli, deps)?;
-    warn_duplicate_packages(&cfg, err_out, cli.json);
+    warn_duplicate_packages(&cfg, &deps.platform, err_out, cli.json);
 
-    let selected: Vec<&PackageSpec> = filter_package_specs(&cfg.packages, opts.only, opts.skip);
+    let applicable: Vec<&PackageSpec> = cfg
+        .packages
+        .iter()
+        .filter(|spec| spec.applies_to(&deps.platform))
+        .collect();
+    let selected: Vec<&PackageSpec> = filter_package_specs(&applicable, opts.only, opts.skip);
     if selected.is_empty() {
         return write_up_to_date(cli, out, 0);
     }
@@ -73,11 +78,12 @@ pub fn cmd_upgrade(
     let show_spinner = deps.stdout_is_tty && !cli.json;
 
     maybe_update_brew(&selected, deps, show_spinner);
+    maybe_update_apt(&selected, deps, opts.check, show_spinner);
 
     let (observed_map, latest_map) =
         fetch_observed_and_latest(&selected, &installers, &ctx, show_spinner);
 
-    let candidates = build_candidates(&selected, &observed_map, &lock, &latest_map);
+    let candidates = build_candidates(&selected, &observed_map, &lock, &ctx.platform, &latest_map);
 
     if opts.check {
         return render_check_output(cli, out, style, selected.len(), &candidates);
@@ -165,6 +171,34 @@ fn maybe_update_brew(selected: &[&PackageSpec], deps: &RuntimeDeps, show_spinner
     }
 }
 
+fn maybe_update_apt(
+    selected: &[&PackageSpec],
+    deps: &RuntimeDeps,
+    check_only: bool,
+    show_spinner: bool,
+) {
+    let has_apt = selected.iter().any(|s| s.installer == InstallerKind::Apt);
+    if check_only || !has_apt || deps.runner.which("apt-get").is_none() {
+        return;
+    }
+    let spinner = if show_spinner {
+        let pb = indicatif::ProgressBar::new_spinner();
+        pb.set_message("Updating APT package lists...");
+        pb.enable_steady_tick(std::time::Duration::from_millis(80));
+        Some(pb)
+    } else {
+        None
+    };
+    let _ = deps.runner.run(
+        &CommandSpec::new("sudo")
+            .args(["apt-get", "update", "-qq"])
+            .env("DEBIAN_FRONTEND", "noninteractive"),
+    );
+    if let Some(pb) = spinner {
+        pb.finish_and_clear();
+    }
+}
+
 fn fetch_observed_and_latest(
     selected: &[&PackageSpec],
     installers: &BTreeMap<InstallerKind, Arc<dyn Installer>>,
@@ -240,6 +274,7 @@ fn build_candidates(
     selected: &[&PackageSpec],
     observed: &BTreeMap<ResourceId, ObservedPackage>,
     lock: &Lockfile,
+    platform: &lapctl_core::Platform,
     latest: &BTreeMap<ResourceId, String>,
 ) -> Vec<UpgradeCandidate> {
     let mut out = Vec::new();
@@ -260,7 +295,7 @@ fn build_candidates(
                 o.version.clone()
             }
         });
-        let locked_entry = lock.package.iter().find(|p| p.id == id);
+        let locked_entry = lock.find_package(&id, platform);
         let locked = locked_entry.and_then(|l| {
             if is_git_cargo {
                 l.sha256
@@ -563,6 +598,7 @@ impl SpecRule {
         match raw.to_ascii_lowercase().as_str() {
             "pkg" | "package" | "packages" => Self::AllPackages,
             "brew" => Self::Installer(InstallerKind::Brew),
+            "apt" => Self::Installer(InstallerKind::Apt),
             "cargo" => Self::Installer(InstallerKind::Cargo),
             "go" => Self::Installer(InstallerKind::Go),
             "uv" => Self::Installer(InstallerKind::Uv),
@@ -591,7 +627,7 @@ impl SpecRule {
 
 /// Filter package specs by exact IDs, package names, installer names, or globs.
 pub fn filter_package_specs<'a>(
-    specs: &'a [PackageSpec],
+    specs: &[&'a PackageSpec],
     only: &[String],
     skip: &[String],
 ) -> Vec<&'a PackageSpec> {
@@ -610,6 +646,7 @@ pub fn filter_package_specs<'a>(
 
     specs
         .iter()
+        .copied()
         .filter(|spec| {
             let keep = only_rules.is_empty() || only_rules.iter().any(|r| r.matches(spec));
             let excluded = skip_rules.iter().any(|r| r.matches(spec));

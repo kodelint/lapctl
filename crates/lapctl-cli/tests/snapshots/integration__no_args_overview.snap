@@ -2,7 +2,7 @@
 source: crates/lapctl-cli/tests/integration.rs
 expression: overview
 ---
-lapctl: reproducible macOS laptop setup from a git repo.
+lapctl: reproducible macOS & Linux setup from a git repo.
 
 Common commands:
   lapctl plan       Preview changes against lapctl.lock
