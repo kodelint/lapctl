@@ -1,6 +1,8 @@
 # lapctl
 
 [![CI](https://github.com/kodelint/lapctl/actions/workflows/ci.yml/badge.svg)](https://github.com/kodelint/lapctl/actions/workflows/ci.yml)
+[![Release Workflow](https://github.com/kodelint/lapctl/actions/workflows/release.yml/badge.svg)](https://github.com/kodelint/lapctl/actions/workflows/release.yml)
+[![Nightly E2E](https://github.com/kodelint/lapctl/actions/workflows/e2e-nightly.yml/badge.svg)](https://github.com/kodelint/lapctl/actions/workflows/e2e-nightly.yml)
 [![Release](https://img.shields.io/github/v/release/kodelint/lapctl?display_name=tag)](https://github.com/kodelint/lapctl/releases)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
 [![Platforms: macOS & Linux](https://img.shields.io/badge/platform-macOS%20%26%20Linux-black.svg)](https://github.com/kodelint/lapctl)

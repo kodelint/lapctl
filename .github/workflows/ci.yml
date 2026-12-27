@@ -10,7 +10,7 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy, and Tests
+    name: Format, Clippy, Tests, Docs, and Schema
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,12 +21,32 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+      - name: Verify committed JSON Schema is up to date
+        shell: bash
+        run: diff -u docs/schema.json <(cargo run --quiet --locked -p lapctl-cli -- schema)
+
+  scripts:
+    name: Script Syntax and Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell scripts
+        run: |
+          sh -n scripts/bootstrap.sh
+          sh -n tests/e2e/run-tart-e2e.sh
+          shellcheck scripts/bootstrap.sh tests/e2e/run-tart-e2e.sh
+      - name: Check Python scripts
+        run: python3 -m py_compile scripts/next-version.py
 
   security:
-    name: Audit and Licenses
+    name: Dependency Audit and Licenses
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
