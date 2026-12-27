@@ -6,6 +6,10 @@
 [![Platforms: macOS & Linux](https://img.shields.io/badge/platform-macOS%20%26%20Linux-black.svg)](https://github.com/kodelint/lapctl)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+<p align="center">
+  <img src="assets/lapctl.png" alt="lapctl - Reproducible macOS and Linux dev machines from git" width="760" />
+</p>
+
 One Rust binary that builds a macOS or Linux dev machine from a git repo.
 
 Declare your toolchains, packages, dotfiles, app configs, and secrets requirements in YAML. Run `lapctl apply` on a new Mac or Ubuntu box and it installs everything, backs up anything it touches, and locks exact versions. Run it again and it does nothing.
